@@ -107,7 +107,8 @@ pub trait TerminalEngine {
     fn tail_text(&self, max: usize) -> Vec<String>;
 
     /// VT bytes that, fed into a fresh engine of the same size, reproduce the visible screen
-    /// (including cell attributes, cursor and alternate-screen state). Scrollback is not included.
+    /// (including cell attributes, cursor and alternate-screen state) and the input modes
+    /// reported by [`TerminalEngine::modes`]. Scrollback is not included.
     fn snapshot_vt(&self) -> Vec<u8>;
 
     /// Last window title set by the program, if any.

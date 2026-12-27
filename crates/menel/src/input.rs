@@ -263,8 +263,12 @@ pub fn encode_mouse(
 }
 
 /// `steps * 3` cursor-key presses for the wheel on the alternate screen without mouse
-/// reporting (what modern terminals do); honours application cursor mode.
+/// reporting (what modern terminals do); honours application cursor mode. Empty when the program
+/// turned alternate scroll off.
 pub fn wheel_arrows(up: bool, steps: u32, modes: Modes) -> Vec<u8> {
+    if modes.alt_scroll_off {
+        return Vec::new();
+    }
     let key = if up { Key::Up } else { Key::Down };
     let one = encode(&key, Mods::default(), modes).unwrap_or_default();
     one.repeat(steps as usize * 3)
@@ -599,5 +603,11 @@ mod tests {
         };
         assert_eq!(wheel_arrows(true, 1, app), b"\x1bOA\x1bOA\x1bOA");
         assert_eq!(wheel_arrows(false, 0, app), b"");
+        let off = Modes {
+            alt_screen: true,
+            alt_scroll_off: true,
+            ..Modes::default()
+        };
+        assert_eq!(wheel_arrows(true, 1, off), b"");
     }
 }
