@@ -382,6 +382,31 @@ fn sgr(fg: Color, bg: Color, flags: Flags) -> String {
     p
 }
 
+/// Sequences that take a fresh engine to the input modes of `mode`. Programs set them once, at
+/// start, so a client that attaches later only learns them from the snapshot.
+fn input_modes_vt(mode: TermMode) -> Vec<u8> {
+    const SET: [(TermMode, &[u8]); 8] = [
+        (TermMode::APP_CURSOR, b"\x1b[?1h"),
+        (TermMode::APP_KEYPAD, b"\x1b="),
+        (TermMode::MOUSE_REPORT_CLICK, b"\x1b[?1000h"),
+        (TermMode::MOUSE_DRAG, b"\x1b[?1002h"),
+        (TermMode::MOUSE_MOTION, b"\x1b[?1003h"),
+        (TermMode::SGR_MOUSE, b"\x1b[?1006h"),
+        (TermMode::FOCUS_IN_OUT, b"\x1b[?1004h"),
+        (TermMode::BRACKETED_PASTE, b"\x1b[?2004h"),
+    ];
+    let mut out = Vec::new();
+    for (flag, seq) in SET {
+        if mode.contains(flag) {
+            out.extend_from_slice(seq);
+        }
+    }
+    if !mode.contains(TermMode::ALTERNATE_SCROLL) {
+        out.extend_from_slice(b"\x1b[?1007l");
+    }
+    out
+}
+
 impl TerminalEngine for AlacrittyEngine {
     fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
@@ -490,6 +515,7 @@ impl TerminalEngine for AlacrittyEngine {
         let _ = write!(out, "\x1b[{};{}H", row + 1, col + 1);
         let visible = self.term.mode().contains(TermMode::SHOW_CURSOR);
         out.extend_from_slice(if visible { b"\x1b[?25h" } else { b"\x1b[?25l" });
+        out.extend_from_slice(&input_modes_vt(*self.term.mode()));
         out
     }
 

@@ -217,5 +217,6 @@ pub(super) fn modes(mode: TermMode) -> Modes {
         mouse_motion: mode.contains(TermMode::MOUSE_MOTION),
         sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
         focus_reporting: mode.contains(TermMode::FOCUS_IN_OUT),
+        alt_scroll_off: !mode.contains(TermMode::ALTERNATE_SCROLL),
     }
 }

@@ -19,6 +19,7 @@ fn assert_round_trip(a: &AlacrittyEngine) -> AlacrittyEngine {
     assert_eq!(b.cursor(), a.cursor());
     assert_eq!(b.alt_screen(), a.alt_screen());
     assert_eq!(cursor_visible(&b), cursor_visible(a));
+    assert_eq!(b.modes(), a.modes());
     for row in 0..usize::from(rows) {
         for col in 0..usize::from(cols) {
             assert_eq!(
@@ -431,6 +432,7 @@ mod render_tests {
         let m = engine(5, 2, "\x1b[?1000h\x1b[?1006h").modes();
         assert!(m.mouse_reporting && m.sgr_mouse);
         assert!(engine(5, 2, "\x1b[?1004h").modes().focus_reporting);
+        assert!(engine(5, 2, "\x1b[?1007l").modes().alt_scroll_off);
     }
 
     #[test]
@@ -460,6 +462,31 @@ mod render_tests {
             assert_eq!(g.cells.len(), 200 * 60);
         }
     }
+}
+
+#[test]
+fn snapshot_vt_round_trip_input_modes() {
+    for seq in [
+        "\x1b[?1h",
+        "\x1b=",
+        "\x1b[?1000h",
+        "\x1b[?1002h",
+        "\x1b[?1003h",
+        "\x1b[?1006h",
+        "\x1b[?1004h",
+        "\x1b[?2004h",
+        "\x1b[?1007l",
+    ] {
+        let a = engine(8, 3, seq);
+        assert_ne!(a.modes(), Modes::default(), "{seq:?}");
+        assert_round_trip(&a);
+    }
+    // What Codex sends at start.
+    let codex = "\x1b[?2004h\x1b[?1004h\x1b[?1049h\x1b[?1007l\
+                 \x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006hhi";
+    let m = assert_round_trip(&engine(8, 3, codex)).modes();
+    assert!(m.alt_screen && m.mouse_reporting && m.mouse_motion && m.sgr_mouse);
+    assert!(m.bracketed_paste && m.focus_reporting && m.alt_scroll_off);
 }
 
 #[test]

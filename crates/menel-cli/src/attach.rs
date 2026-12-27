@@ -185,7 +185,12 @@ pub fn term_action(ev: &Event, chord: &mut Chord, session: SessionId) -> TermAct
     }
 }
 
-/// Disables raw mode when dropped.
+/// Turns off the input modes a session's program may have set in the user's terminal, which
+/// would otherwise keep sending mouse and focus reports to the shell after a detach.
+const RESET_INPUT_MODES: &[u8] = b"\x1b[?1l\x1b>\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\
+    \x1b[?1004l\x1b[?2004l\x1b[?1007h";
+
+/// Resets the input modes and disables raw mode when dropped.
 struct RawGuard;
 
 impl RawGuard {
@@ -198,6 +203,10 @@ impl RawGuard {
 
 impl Drop for RawGuard {
     fn drop(&mut self) {
+        let mut stdout = std::io::stdout();
+        let _ = stdout
+            .write_all(RESET_INPUT_MODES)
+            .and_then(|()| stdout.flush());
         let _ = terminal::disable_raw_mode();
     }
 }
