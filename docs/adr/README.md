@@ -31,6 +31,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0023](0023-agent-runs.md) | Agent runs: `run`, `wait`, `screen`, launch templates, run worktrees | Accepted | M5 |
 | [0024](0024-appearance-themes.md) | Appearance: themes as data, chosen from Settings (amends 0009, 0019) | Proposed | Visual roadmap |
 | [0025](0025-folder-picker.md) | Folder picker for Windows and WSL paths; sessions as cards in the workspace form (amends 0015, 0017) | Accepted | Projects from the UI |
+| [0026](0026-native-orchestration.md) | Native, optional multi-agent orchestration (Constellation) | Proposed | M5 (P1–P3) |
 
 ## Template
 

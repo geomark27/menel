@@ -196,11 +196,14 @@ impl Agents {
             let wants = self.detector.wants_output_tail(session);
             let record_text = tracked && self.recorder.as_ref().is_some_and(Recorder::text);
             if wants || record_text {
-                let raw = self.tails.entry(session).or_default();
-                raw.extend_from_slice(bytes);
-                if raw.len() > TAIL_RAW_BYTES {
-                    raw.drain(..raw.len() - TAIL_RAW_BYTES);
-                }
+                // Trim before appending so a burst cannot inflate the session's retained capacity.
+                let raw = self
+                    .tails
+                    .entry(session)
+                    .or_insert_with(|| Vec::with_capacity(TAIL_RAW_BYTES));
+                let suffix = &bytes[bytes.len().saturating_sub(TAIL_RAW_BYTES)..];
+                raw.drain(..(raw.len() + suffix.len()).saturating_sub(TAIL_RAW_BYTES));
+                raw.extend_from_slice(suffix);
                 let text = menel_pty::text::strip_vt(&String::from_utf8_lossy(raw));
                 let skip = text.chars().count().saturating_sub(TAIL_CHARS);
                 let tail: String = text.chars().skip(skip).collect();
@@ -512,12 +515,59 @@ mod tests {
         assert_eq!(a.attention()[0].kind, AttentionKind::Failed);
     }
 
-    #[test]
-    fn prompt_hint_text_is_stripped_of_escapes_across_chunks() {
+    fn agents_with_prompt_hint() -> Agents {
         let tpl = r#"[{"kind":"claude","match_any":[{"argv0":"claude"}],"prompt_hints":["Proceed? (y/n)"]}]"#;
         let extra = menel_agent::parse_templates(tpl).unwrap();
         let mut a = Agents::with_templates(extra, 1, 1);
         a.on_proc_tree(S, &[obs(10, 1, "sh", &["claude"])], 0);
+        a
+    }
+
+    #[test]
+    fn prompt_tail_matches_the_latest_bytes_at_chunk_boundaries() {
+        let mut a = agents_with_prompt_hint();
+        let mut stream = Vec::new();
+        for (i, size) in [
+            1,
+            TAIL_RAW_BYTES - 1,
+            0,
+            TAIL_RAW_BYTES,
+            0,
+            TAIL_RAW_BYTES + 1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chunk = vec![b'a' + i as u8; size];
+            stream.extend_from_slice(&chunk);
+            a.on_output(S, &chunk, i as u64);
+            let start = stream.len().saturating_sub(TAIL_RAW_BYTES);
+            assert_eq!(a.tails[&S], &stream[start..]);
+        }
+    }
+
+    #[test]
+    fn prompt_tail_stays_bounded_after_bursts() {
+        let mut a = agents_with_prompt_hint();
+        let mut burst = vec![b'x'; 64 * 1024];
+        a.on_output(S, &burst, 100);
+        burst.fill(b'y');
+        burst.extend_from_slice(b"Proceed? ");
+        a.on_output(S, &burst, 1000);
+        a.on_output(S, b"(y/n)", 1010);
+
+        let raw = &a.tails[&S];
+        assert_eq!(raw.len(), TAIL_RAW_BYTES);
+        assert_eq!(raw.capacity(), TAIL_RAW_BYTES);
+        let prefix = raw.strip_suffix(b"Proceed? (y/n)").unwrap();
+        assert!(prefix.iter().all(|&b| b == b'y'));
+        a.tick(5000);
+        assert_eq!(a.attention().len(), 1);
+    }
+
+    #[test]
+    fn prompt_hint_text_is_stripped_of_escapes_across_chunks() {
+        let mut a = agents_with_prompt_hint();
         a.on_output(S, b"x", 100);
         // The hint is split by colour codes and across two chunks.
         a.on_output(S, b"Proceed? \x1b[1m(y", 1000);
