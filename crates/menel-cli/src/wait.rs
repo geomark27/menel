@@ -66,8 +66,9 @@ fn parse_until(list: &str) -> Result<Vec<State>, CliError> {
 /// State of a session given its root agent's; `None` when the host lost it.
 fn state_of(session: SessionState, agent: Option<AgentState>) -> Option<State> {
     Some(match session {
-        SessionState::Exited(Some(0) | None) => State::Done,
-        SessionState::Exited(Some(_)) | SessionState::Killed => State::Failed,
+        SessionState::Exited(Some(0)) => State::Done,
+        // No code: the program never started, or nobody could tell how it ended.
+        SessionState::Exited(_) | SessionState::Killed => State::Failed,
         SessionState::Lost => return None,
         SessionState::Booting | SessionState::Running => match agent {
             None | Some(AgentState::Starting | AgentState::Working) => State::Working,
@@ -394,7 +395,7 @@ mod tests {
         // The end of the process wins over the agent.
         for (session, want) in [
             (S::Exited(Some(0)), Some(State::Done)),
-            (S::Exited(None), Some(State::Done)),
+            (S::Exited(None), Some(State::Failed)),
             (S::Exited(Some(2)), Some(State::Failed)),
             (S::Killed, Some(State::Failed)),
             (S::Lost, None),

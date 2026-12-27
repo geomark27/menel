@@ -16,11 +16,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_ipc::codec::{Frame, read_frame, read_message, write_frame};
-use menel_ipc::msg::PROTOCOL_VERSION;
 use menel_ipc::msg::guest::{GuestEvent, GuestRequest, ProcEntry};
+use menel_ipc::msg::{PROTOCOL_VERSION, WSL_LOGIN_SHELL};
 use menel_proc::{descendants, git_command, run_limited, sample, snapshot};
 use menel_pty::backend::spawn_native;
 use menel_pty::{Pty, PtyCommand, PtySize};
+
+use crate::login_path::LoginPath;
 
 /// Events queued for the writer thread before senders block.
 const EVENT_QUEUE: usize = 256;
@@ -30,6 +32,9 @@ const OBSERVE_EVERY: Duration = Duration::from_secs(1);
 const DRAIN_IDLE: Duration = Duration::from_millis(100);
 /// How long shutdown waits for killed session trees (the PTY escalates HUP to KILL after 2 s).
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
+/// Exit codes of a session that never started, as shells report them.
+const NOT_FOUND: i32 = 127;
+const CANNOT_RUN: i32 = 126;
 
 /// A PTY shared between the control loop and the session's pump thread.
 type SharedPty = Arc<dyn Pty + Send + Sync>;
@@ -59,6 +64,8 @@ pub fn serve<R: Read, W: Write + Send + 'static>(mut input: R, output: W) -> io:
         .name("guest-writer".into())
         .spawn(move || writer_loop(rx, output))?;
     let sessions: Sessions = Arc::default();
+    let login_path = LoginPath::default();
+    login_path.refresh();
 
     let sent = events.send(GuestEvent::Hello {
         version: PROTOCOL_VERSION,
@@ -66,7 +73,7 @@ pub fn serve<R: Read, W: Write + Send + 'static>(mut input: R, output: W) -> io:
     });
     let result = match sent {
         Ok(()) => handshake(&mut input, &events)
-            .and_then(|()| control_loop(&mut input, &events, &sessions)),
+            .and_then(|()| control_loop(&mut input, &events, &sessions, &login_path)),
         Err(_) => Err(io::Error::new(io::ErrorKind::BrokenPipe, "writer ended")),
     };
 
@@ -130,7 +137,12 @@ fn handshake<R: Read>(input: &mut R, events: &Events) -> io::Result<()> {
     }
 }
 
-fn control_loop<R: Read>(input: &mut R, events: &Events, sessions: &Sessions) -> io::Result<()> {
+fn control_loop<R: Read>(
+    input: &mut R,
+    events: &Events,
+    sessions: &Sessions,
+    login_path: &LoginPath,
+) -> io::Result<()> {
     while let Some(frame) = read_message::<_, GuestRequest>(input)? {
         let request = match frame {
             Frame::Msg(request) => request,
@@ -147,9 +159,21 @@ fn control_loop<R: Read>(input: &mut R, events: &Events, sessions: &Sessions) ->
                 id,
                 argv,
                 cwd,
-                env,
+                mut env,
                 size,
-            } => spawn(id, argv, cwd, env, size, events, sessions),
+            } => {
+                // A login shell works its own `PATH` out, and must not wait for ours.
+                if !is_login_shell(&argv)
+                    && !env.iter().any(|(k, _)| k == "PATH")
+                    && let Some(path) = login_path.get()
+                {
+                    env.push(("PATH".into(), path));
+                }
+                if spawn(id, argv, cwd, env, size, events, sessions) == Some(NOT_FOUND) {
+                    // It may have been installed since: a retry gets the current `PATH`.
+                    login_path.refresh();
+                }
+            }
             GuestRequest::Input { id, bytes } => {
                 if let Some(s) = sessions.lock().unwrap().get(&id) {
                     let _ = s.input.send(bytes);
@@ -259,6 +283,14 @@ fn expand_home(cwd: &str, home: Option<&str>) -> String {
     }
 }
 
+fn is_login_shell(argv: &[String]) -> bool {
+    let (program, args) = WSL_LOGIN_SHELL;
+    argv.split_first()
+        .is_some_and(|(p, rest)| p == program && rest == args)
+}
+
+/// Starts a session. One that cannot start ends at once, with the reason on its screen and the
+/// returned exit code.
 fn spawn(
     id: u64,
     argv: Vec<String>,
@@ -267,20 +299,30 @@ fn spawn(
     size: menel_ipc::msg::Size,
     events: &Events,
     sessions: &Sessions,
-) {
-    let failed = |events: &Events, message: String| {
+) -> Option<i32> {
+    let failed = |code: i32, message: String| {
+        let _ = events.send(GuestEvent::Output {
+            id,
+            seq: 0,
+            bytes: format!("menel: {message}\r\n").into_bytes(),
+        });
         report(events, format!("session {id}: {message}"));
-        let _ = events.send(GuestEvent::Exited { id, code: None });
+        let _ = events.send(GuestEvent::Exited {
+            id,
+            code: Some(code),
+        });
+        Some(code)
     };
     if sessions.lock().unwrap().contains_key(&id) {
         // Same id as a live session: refuse without touching it (the host owns id allocation).
-        return report(events, format!("session {id}: duplicate id"));
+        report(events, format!("session {id}: duplicate id"));
+        return None;
     }
     let Some((program, args)) = argv.split_first() else {
-        return failed(events, "empty argv".into());
+        return failed(CANNOT_RUN, "empty argv".into());
     };
     let Some(size) = PtySize::new(size.rows, size.cols) else {
-        return failed(events, "zero-sized terminal".into());
+        return failed(CANNOT_RUN, "zero-sized terminal".into());
     };
     let home = std::env::var("HOME").ok();
     let cwd = match cwd {
@@ -293,7 +335,7 @@ fn spawn(
     // "cannot spawn \"sh\"": name the folder instead.
     if let Some(dir) = cwd.as_ref().filter(|d| !d.is_dir()) {
         return failed(
-            events,
+            CANNOT_RUN,
             format!("cannot start in folder {:?}: not found", dir.display()),
         );
     }
@@ -305,7 +347,13 @@ fn spawn(
     };
     let (pty, output): (SharedPty, _) = match spawn_native(&cmd, size) {
         Ok((pty, output)) => (Arc::from(pty), output),
-        Err(e) => return failed(events, format!("cannot spawn {program:?}: {e}")),
+        Err(e) => {
+            let code = match e.kind() {
+                io::ErrorKind::NotFound => NOT_FOUND,
+                _ => CANNOT_RUN,
+            };
+            return failed(code, format!("cannot spawn {program:?}: {e}"));
+        }
     };
     let (input, input_rx) = channel::<Vec<u8>>();
     let writer_pty = Arc::clone(&pty);
@@ -325,6 +373,7 @@ fn spawn(
     );
     let (events, sessions) = (events.clone(), Arc::clone(sessions));
     thread::spawn(move || pump(id, pty, output, events, sessions));
+    None
 }
 
 /// Forwards one session's output, metrics and process tree until it ends, then `Exited`.

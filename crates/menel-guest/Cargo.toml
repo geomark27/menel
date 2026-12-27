@@ -8,12 +8,12 @@ publish.workspace = true
 license.workspace = true
 
 # The guest only makes sense on Linux; the Windows/macOS build is an exit-2 stub with no
-# dependencies. rustix is used only to duplicate stdout as an unbuffered `File`.
+# dependencies. rustix duplicates stdout as an unbuffered `File` and isolates the login shell.
 [target.'cfg(target_os = "linux")'.dependencies]
 menel-ipc = { path = "../menel-ipc" }
 menel-pty = { path = "../menel-pty" }
 menel-proc = { path = "../menel-proc" }
-rustix = { version = "1", default-features = false, features = ["std", "stdio"] }
+rustix = { version = "1", default-features = false, features = ["process", "std", "stdio"] }
 
 [lints]
 workspace = true

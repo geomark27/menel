@@ -90,7 +90,7 @@ fn a_missing_folder_is_named_in_the_spawn_error() {
         match read_frame::<_, GuestEvent>(&mut stdout).unwrap().unwrap() {
             GuestEvent::Error { message: m } => message = Some(m),
             GuestEvent::Exited { id: 3, code } => {
-                assert_eq!(code, None);
+                assert_eq!(code, Some(126));
                 break;
             }
             _ => {}
@@ -353,4 +353,93 @@ fn a_running_exec_does_not_block_the_control_loop() {
     assert!(t.elapsed() < Duration::from_secs(3));
     write_frame(&mut stdin, &GuestRequest::Shutdown).unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+/// A guest whose user has a login shell that puts `<dir>/bin` first in `PATH`. That folder holds
+/// the program `menel-tool`, and the shell leaves a process behind that keeps its output open.
+fn start_with_login_shell(dir: &std::path::Path) -> std::process::Child {
+    use std::os::unix::fs::PermissionsExt;
+    let script = |path: &std::path::Path, body: &str| {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    script(&dir.join("bin/menel-tool"), "echo tool-ran");
+    let shell = dir.join("shell");
+    script(
+        &shell,
+        &format!(
+            "[ \"$1 $2 $3\" = '-i -l -c' ] || exit 9\necho startup noise\nsleep 8 &\n\
+             PATH='{}':$PATH\nexport PATH\neval \"$4\"",
+            dir.join("bin").display()
+        ),
+    );
+    Command::new(env!("CARGO_BIN_EXE_menel-guest"))
+        .arg("--stdio")
+        .env("SHELL", &shell)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Runs `argv` in a fresh guest of [`start_with_login_shell`]; its screen output and exit code.
+fn run_with_login_shell(name: &str, argv: &[&str], env: &[(&str, &str)]) -> (String, Option<i32>) {
+    let dir = std::env::temp_dir().join(format!("menel-guest-{name}-{}", std::process::id()));
+    let mut child = start_with_login_shell(&dir);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let _: GuestEvent = read_frame(&mut stdout).unwrap().unwrap();
+    for request in [
+        GuestRequest::Hello {
+            version: PROTOCOL_VERSION,
+        },
+        GuestRequest::Spawn {
+            id: 5,
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: None,
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            size: Size {
+                cols: 200,
+                rows: 24,
+            },
+        },
+    ] {
+        write_frame(&mut stdin, &request).unwrap();
+    }
+    let mut out = Vec::new();
+    let code = loop {
+        match read_frame::<_, GuestEvent>(&mut stdout).unwrap().unwrap() {
+            GuestEvent::Output { id: 5, bytes, .. } => out.extend(bytes),
+            GuestEvent::Exited { id: 5, code } => break code,
+            _ => {}
+        }
+    };
+    write_frame(&mut stdin, &GuestRequest::Shutdown).unwrap();
+    assert!(child.wait().unwrap().success());
+    std::fs::remove_dir_all(&dir).unwrap();
+    (String::from_utf8_lossy(&out).into_owned(), code)
+}
+
+#[test]
+fn a_program_is_found_through_the_path_of_the_login_shell() {
+    let (out, code) = run_with_login_shell("found", &["menel-tool"], &[]);
+    assert_eq!((out.as_str(), code), ("tool-ran\r\n", Some(0)));
+}
+
+#[test]
+fn a_path_given_with_the_session_wins() {
+    let path = [("PATH", "/usr/bin:/bin")];
+    let (out, code) = run_with_login_shell("given", &["sh", "-c", "echo \"$PATH\""], &path);
+    assert_eq!((out.as_str(), code), ("/usr/bin:/bin\r\n", Some(0)));
+}
+
+#[test]
+fn a_program_that_does_not_exist_fails_and_says_so_on_screen() {
+    let (out, code) = run_with_login_shell("missing", &["menel-no-such-program"], &[]);
+    assert_eq!(code, Some(127));
+    assert!(out.contains("menel-no-such-program"), "{out}");
 }
