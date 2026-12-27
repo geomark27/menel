@@ -134,6 +134,38 @@ becomes `/home/x`).
 MENEL remembers the files it opened (`--workspace` included) in `ui-state.toml`, up to 20, and
 forgets those that are gone.
 
+### Preview and launch a workspace in batches
+
+For a saved workspace with one parent and two children, preview the commands and start
+the parent and first child. Later, open the remaining slot with another explicit launch.
+
+```sh
+menel-cli up . --dry-run --max-active 2
+menel-cli up . --max-active 2
+menel-cli up . --max-active 3
+```
+
+Use `menel-cli.exe` for the Windows host. Add `--json` for structured output. The preview
+leaves the host and sessions untouched. It includes command arguments, which may contain
+sensitive values, and omits environment variables.
+
+The limit counts active declared sessions in this plan, including parents. A row marked
+`deferred` waits for another explicit invocation. A completed command may run again on the
+next invocation. Check the preview before repeating a workspace with one-shot commands.
+`--max-active 0` skips all launches for that invocation and preserves live sessions.
+The limit applies only to this CLI call. Opening the workspace in the UI still uses the
+normal launch behaviour.
+
+### Mission Control and attention
+
+Press Ctrl+Shift+P and choose **Mission Control**. Filter by project, session, agent or
+status. Waiting agents come first, followed by failed agents. Click a row or press Enter
+to reveal the session, even inside a collapsed project. Esc closes the list.
+
+Ctrl+Shift+A opens the oldest available request and acknowledges it. Repeated presses
+while that acknowledgement is pending leave the next request alone. Opening a session
+from Mission Control leaves its requests pending.
+
 ## Settings
 
 `Ctrl+,` (or **Settings** in the palette) opens a **Settings** tab after the session tabs. It has

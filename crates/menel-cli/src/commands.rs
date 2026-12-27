@@ -63,7 +63,8 @@ Commands:
                                    live event feed
   wait ID... [--until STATES] [--any] [--timeout SECS] [--json]
                                    block until sessions reach a state
-  up [PATH|NAME] [--json]          start the sessions declared in menel.toml (and the host)
+  up [PATH|NAME] [--max-active N] [--dry-run] [--json]
+                                   start the sessions declared in menel.toml (and the host)
   down [PATH|NAME] [--forget] [--json]
                                    stop the sessions of a workspace
   status [PATH|NAME] [--json]      declared vs running sessions of a workspace
@@ -141,7 +142,7 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
             "Usage: menel-cli wait ID... [--until STATES] [--any] [--timeout SECS] [--json]\n\nBlocks until every session has reached one of STATES (with --any: the first one). A state\ncounts once reached, even if the session changes afterwards. STATES is a comma-separated\nlist of working, waiting, idle, done, failed and exited (default: waiting,idle,done,failed).\nThe state is the one of the session's agent (a running session without one is working); an\nended process is done with exit code 0 and failed otherwise, and also matches exited.\nA restarted session is followed to its new id. --timeout SECS gives up after SECS seconds.\nPrints `ID NAME STATE [exit=N]` per session, also on timeout; --json prints an array of\n{\"id\",\"name\",\"state\",\"exit_code\",\"reached\"}.\nExit 0 condition met, 1 error, 2 usage, 3 host not running, 4 timeout, 5 a session is gone\n(unknown, removed or lost).\n"
         }
         "up" => {
-            "Usage: menel-cli up [PATH|NAME] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .) or NAME\n(a workspace in <config>/workspaces/). Starts the host if it is not running and spawns every\ndeclared session that is not already running, parents first (a child opens as a sub-agent tab\nof its parent); the sessions join the project `<workspace>`. Prints SESSION ACTION ID with\nACTION started, running, failed: <message> or skipped: parent failed, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed or was skipped, 2 for a usage or menel.toml error.\n"
+            "Usage: menel-cli up [PATH|NAME] [--max-active N] [--dry-run] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .) or NAME\n(a workspace in <config>/workspaces/). Starts the host if it is not running and spawns every\ndeclared session that is not already running, parents first (a child opens as a sub-agent tab\nof its parent); the sessions join the project `<workspace>`. Prints SESSION ACTION ID with\nACTION started, running, failed: <message> or skipped: parent failed, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed or was skipped, 2 for a usage or menel.toml error.\n\n--max-active N launches in batches: a session is started only while the declared sessions of\nthis menel.toml that are active (already running or just started, parents included) number\nfewer than N. The rest, with their children, get ACTION deferred, which is not a failure.\nNothing is relaunched automatically: run `up` again to fill free slots. N = 0 launches\nnothing and does not start the host. Also applies to --dry-run.\n\n--dry-run prints what `up` would do, parents first, without starting the host or any session:\nSESSION ACTION ID PARENT KIND PROGRAM ARGS CWD with ACTION start, running or deferred, preceded by\n`would start host` when it is not running. A running session has no PROGRAM or ARGS (the host\ndoes not report them) and shows its live CWD. Environment variables are never printed, but\narguments are printed as written. With --json: {\"dry_run\":true,\"would_start_host\":bool,\n\"sessions\":[{\"name\",\"action\",\"id\",\"parent\",\"kind\",\"program\",\"args\",\"cwd\"}]}.\n"
         }
         "down" => {
             "Usage: menel-cli down [PATH|NAME] [--forget] [--json]\n\nPATH or NAME (a workspace in <config>/workspaces/). Kills the running sessions of the\nproject `<workspace>`, children before parents (waits up to 5 s for them to end). With\n--forget also removes the finished ones of that workspace from the host. Never starts the\nhost: exit 3 when it is not running. Prints SESSION RESULT.\n"
@@ -183,7 +184,7 @@ impl Parsed {
         self.multi.get(n).map_or(&[], Vec::as_slice)
     }
 
-    fn num<T: std::str::FromStr>(&self, n: &str) -> Result<Option<T>, CliError> {
+    pub(crate) fn num<T: std::str::FromStr>(&self, n: &str) -> Result<Option<T>, CliError> {
         self.opt(n)
             .map(|v| {
                 v.parse::<T>()

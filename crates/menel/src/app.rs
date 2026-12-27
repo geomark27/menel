@@ -22,7 +22,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
-use menel_ipc::msg::{ClientMsg, FEATURE_ADOPT, HostMsg, SessionId, SessionInfo, Size};
+use menel_ipc::msg::{
+    AttentionId, ClientMsg, FEATURE_ADOPT, HostMsg, SessionId, SessionInfo, Size,
+};
 use menel_render::{Rect, Renderer};
 use menel_update::{Applied, Progress, Release, UpdateError};
 use winit::application::ApplicationHandler;
@@ -1022,9 +1024,7 @@ impl App {
             }
             Shortcut::OpenAttention => {
                 if let Some(id) = self.state.oldest_attention() {
-                    self.leave_settings();
-                    let msgs = self.state.open_attention(id);
-                    self.after_change(msgs);
+                    self.open_attention(id);
                 }
             }
             Shortcut::Copy => {
@@ -1058,6 +1058,13 @@ impl App {
                     self.after_change(Vec::new());
                 }
             }
+        }
+    }
+
+    fn open_attention(&mut self, id: AttentionId) {
+        if let Some(msgs) = self.state.open_attention(id) {
+            self.leave_settings();
+            self.after_change(msgs);
         }
     }
 
@@ -1349,6 +1356,20 @@ impl App {
             Action::OpenSwitcher => {
                 if let Some(id) = self.state.focused {
                     self.open_switcher(id);
+                }
+            }
+            Action::MissionControl => {
+                self.state.close_search();
+                self.palette = Some(Palette::mission(self.state.mission_sessions()));
+                self.cancel_held();
+                self.last_motion = None;
+                self.update_hover();
+            }
+            Action::FocusSession(id) => {
+                if self.state.sessions.contains_key(&id) {
+                    self.leave_settings();
+                    self.state.reveal(id);
+                    self.after_change(Vec::new());
                 }
             }
             Action::GitSwitch {
@@ -3085,14 +3106,10 @@ impl App {
                 self.state.toggle_sidebar();
                 self.after_change(Vec::new());
             }
-            Hit::AttentionOpen(id) => {
-                self.leave_settings();
-                let msgs = self.state.open_attention(id);
-                self.after_change(msgs);
-            }
+            Hit::AttentionOpen(id) => self.open_attention(id),
             Hit::AttentionDismiss(id) => {
                 let msg = self.state.ack(id);
-                self.send(vec![msg]);
+                self.send(msg.into_iter().collect());
             }
             Hit::OpenPalette => {
                 if self.palette.is_none() {
@@ -4094,6 +4111,12 @@ impl App {
     fn draw(&mut self) {
         let now = Instant::now();
         let mut vm = self.state.view_model(now);
+        // Refreshed only here, so a click or Enter picks from the rows on screen.
+        if let Some(p) = self.palette.as_mut()
+            && p.is_mission()
+        {
+            p.set_sessions(self.state.mission_sessions());
+        }
         vm.palette = self.palette.as_ref().map(Palette::view);
         self.check_folders();
         self.settings_view(&mut vm);
