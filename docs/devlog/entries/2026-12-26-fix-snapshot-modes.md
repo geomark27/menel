@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos Jacome
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.5.4
 ---
 
 # The mouse wheel keeps working after switching tabs
