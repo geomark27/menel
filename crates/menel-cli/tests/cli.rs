@@ -664,6 +664,144 @@ fn up_spawns_declared_sessions_in_the_project() {
 }
 
 #[test]
+fn up_dry_run_without_a_host() {
+    let dir = std::env::temp_dir().join(unique("wsdry"));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The child comes first in the file: the plan must still list its parent before it.
+    std::fs::write(
+        dir.join("menel.toml"),
+        "[workspace]\nname = \"dry\"\n\n\
+         [[session]]\nname = \"kid\"\nparent = \"lead\"\ncommand = [\"no-such-program\", \"a b\"]\n\
+         env = { TOKEN = \"hunter2\" }\n\n\
+         [[session]]\nname = \"lead\"\ncwd = \"sub\"\ncommand = [\"lead-program\"]\n",
+    )
+    .unwrap();
+    let d = dir.to_str().unwrap();
+    let cwd = dir.join("sub");
+    let cwd = cwd.to_str().unwrap();
+    let name = unique("drynohost");
+
+    let o = cli_on(&name, &["up", d, "--dry-run", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(!o.text().contains("hunter2") && !o.text().contains("TOKEN"));
+    let v = wait_json(&o);
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(v["would_start_host"], true);
+    let rows = v["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "lead");
+    assert!(rows[0]["parent"].is_null());
+    assert_eq!(rows[1]["name"], "kid");
+    assert_eq!(rows[1]["parent"], "lead");
+    assert_eq!(rows[1]["program"], "no-such-program");
+    assert_eq!(rows[1]["args"], serde_json::json!(["a b"]));
+    for r in rows {
+        assert_eq!(r["action"], "start");
+        assert!(r["id"].is_null());
+        assert_eq!(r["cwd"], cwd);
+    }
+
+    let o = cli_on(&name, &["up", d, "--dry-run"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let t = o.text();
+    assert!(t.starts_with("would start host\nSESSION"), "{t}");
+    assert!(t.contains(r#"["a b"]"#), "{t}");
+    assert!(!t.contains("hunter2") && !t.contains("TOKEN"), "{t}");
+
+    assert!(
+        Connection::connect(&name).is_err(),
+        "dry run started a host"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn up_dry_run_keeps_existing_sessions() {
+    let host = Host::start("wsdryrun");
+    let dir = workspace_dir("wsdrydir", "dryrun");
+    let d = dir.to_str().unwrap();
+    assert_eq!(host.cli(&["up", d]).code, 0);
+    let before = ls_rows(&host);
+
+    let file = dir.join("menel.toml");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("\n[[session]]\nname = \"three\"\nparent = \"one\"\ncommand = [\"later\"]\n");
+    std::fs::write(&file, text).unwrap();
+
+    let o = host.cli(&["up", d, "--dry-run", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    assert_eq!(v["would_start_host"], false);
+    let rows = v["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for r in &rows[..2] {
+        assert_eq!(r["action"], "running");
+        assert!(r["id"].is_u64());
+        assert!(r["program"].is_null() && r["args"].is_null());
+    }
+    assert_eq!(rows[2]["action"], "start");
+    assert_eq!(rows[2]["parent"], "one");
+    assert_eq!(rows[2]["program"], "later");
+    assert_eq!(ls_rows(&host).len(), before.len());
+
+    let o = host.cli(&["down", d, "--forget"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn up_max_active_zero_does_not_start_a_host() {
+    let dir = workspace_dir("wsmax0", "max0");
+    let d = dir.to_str().unwrap();
+    let name = unique("max0nohost");
+
+    let o = cli_on(&name, &["up", d, "--max-active", "0", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    assert_eq!(v["host_started"], false);
+    let rows = v["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r["action"] == "deferred" && r["error"].is_null())
+    );
+
+    let o = cli_on(&name, &["up", d, "--max-active=0", "--dry-run", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(wait_json(&o)["would_start_host"], false);
+
+    assert_eq!(cli_on(&name, &["up", d, "--max-active", "-1"]).code, 2);
+    assert!(Connection::connect(&name).is_err(), "a host was started");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn up_max_active_launches_in_batches() {
+    let host = Host::start("wsmax");
+    let dir = workspace_dir("wsmaxdir", "maxa");
+    let d = dir.to_str().unwrap();
+
+    let o = host.cli(&["up", d, "--max-active", "1"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let t = o.text();
+    assert_eq!(t.matches("started").count(), 1, "{t}");
+    assert_eq!(t.matches("deferred").count(), 1, "{t}");
+
+    // The running session still holds the only slot.
+    let o = host.cli(&["up", d, "--max-active", "1"]);
+    assert_eq!(o.text().matches("deferred").count(), 1, "{}", o.text());
+    assert_eq!(ls_rows(&host).len(), 1);
+
+    let o = host.cli(&["up", d, "--max-active", "2"]);
+    assert_eq!(o.text().matches("started").count(), 1, "{}", o.text());
+    assert_eq!(ls_rows(&host).len(), 2);
+
+    let o = host.cli(&["down", d, "--forget"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workspace_errors_and_no_host() {
     let dir = workspace_dir("wserr", "wse");
     let d = dir.to_str().unwrap();

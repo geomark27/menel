@@ -159,6 +159,8 @@ pub struct State {
     pub sessions: BTreeMap<SessionId, Sess>,
     pub agents: BTreeMap<AgentId, AgentInfo>,
     pub attention: BTreeMap<AttentionId, AttentionItem>,
+    /// Acknowledged items the host has not resolved yet.
+    pending_acks: BTreeSet<AttentionId>,
     pub focused: Option<SessionId>,
     layouts: BTreeMap<String, Layout>,
     tab_order: BTreeMap<String, Vec<SessionId>>,
@@ -202,6 +204,17 @@ pub struct State {
 pub enum GitEvent {
     Branches(SessionId),
     Done(SessionId, Result<String, GitError>),
+}
+
+/// One session as Mission Control lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionSession {
+    pub id: SessionId,
+    /// Empty when ungrouped.
+    pub project: String,
+    pub name: String,
+    pub agent: Option<String>,
+    pub status: String,
 }
 
 /// An agent that a branch switch would pull the files from under.
@@ -462,6 +475,7 @@ impl State {
             sessions: BTreeMap::new(),
             agents: BTreeMap::new(),
             attention: BTreeMap::new(),
+            pending_acks: BTreeSet::new(),
             focused: None,
             layouts: BTreeMap::new(),
             tab_order: BTreeMap::new(),
@@ -535,6 +549,10 @@ impl State {
                     self.sessions.insert(id, sess);
                 }
                 self.forgotten.extend(old.keys().map(|id| id.0));
+                // Only sessions that left the list: an item may arrive before its session.
+                self.attention.retain(|_, i| !old.contains_key(&i.session));
+                self.pending_acks
+                    .retain(|id| self.attention.contains_key(id));
                 self.restore_saved_layouts();
                 if self
                     .focused
@@ -709,6 +727,7 @@ impl State {
             }
             HostMsg::AttentionResolved { id } => {
                 self.attention.remove(&id);
+                self.pending_acks.remove(&id);
             }
             HostMsg::Error { message, .. } => self.set_banner(message, at),
             HostMsg::Bell { session } => {
@@ -850,6 +869,7 @@ impl State {
         self.drop_hover_of(id);
         self.agents.retain(|_, a| a.session != id);
         self.attention.retain(|_, i| i.session != id);
+        self.pending_acks.retain(|a| self.attention.contains_key(a));
         for l in self.layouts.values_mut() {
             if let Some(root) = l.root.take() {
                 l.root = layout::remove(root, id);
@@ -1029,6 +1049,9 @@ impl State {
     /// Records the features of the host a client just connected to. The client's handshake
     /// consumes `Hello`, so this is the only way they reach the state on a real connection.
     pub fn set_host_features(&mut self, features: &[String]) {
+        // The host replays every open item on connect; anything kept here may be resolved.
+        self.attention.clear();
+        self.pending_acks.clear();
         self.set_git_enabled(features.iter().any(|f| f == FEATURE_GIT));
         self.restart_enabled = features.iter().any(|f| f == FEATURE_RESTART);
     }
@@ -1125,6 +1148,8 @@ impl State {
     /// The connection to the host dropped: engines stay for display but nothing is attached.
     pub fn on_disconnected(&mut self, reason: String) {
         self.host = HostStatus::Disconnected(reason);
+        // An unanswered `ack` may never have reached the host.
+        self.pending_acks.clear();
         for s in self.sessions.values_mut() {
             s.attached = false;
             s.last_seq = None;
@@ -1652,24 +1677,46 @@ impl State {
         self.sidebar_compact = !self.sidebar_compact;
     }
 
-    /// Message that acknowledges an attention item.
-    pub fn ack(&self, id: AttentionId) -> ClientMsg {
-        ClientMsg::AckAttention { id }
+    /// Message that acknowledges an attention item; `None` when the item is gone, its `ack` is
+    /// still unanswered, or there is no host to send it to.
+    pub fn ack(&mut self, id: AttentionId) -> Option<ClientMsg> {
+        let connected = !matches!(self.host, HostStatus::Disconnected(_));
+        (connected && self.attention.contains_key(&id) && self.pending_acks.insert(id))
+            .then_some(ClientMsg::AckAttention { id })
     }
 
-    /// Focuses the session of an attention item and acknowledges it.
-    pub fn open_attention(&mut self, id: AttentionId) -> Vec<ClientMsg> {
-        if let Some(item) = self.attention.get(&id) {
-            let session = item.session;
-            self.focus(session);
+    /// Reveals the session of an attention item and acknowledges it, returning what to send.
+    /// `None`, changing nothing, when the item or its session is gone or the item already waits
+    /// for the host to resolve it.
+    pub fn open_attention(&mut self, id: AttentionId) -> Option<Vec<ClientMsg>> {
+        let session = self.attention.get(&id)?.session;
+        if !self.sessions.contains_key(&session) || self.pending_acks.contains(&id) {
+            return None;
         }
-        vec![self.ack(id)]
+        self.reveal(session);
+        Some(self.ack(id).into_iter().collect())
     }
 
-    /// The oldest open attention item.
+    /// Like [`State::focus`], but also puts an already focused session back on screen and
+    /// expands its project.
+    pub fn reveal(&mut self, id: SessionId) {
+        if !self.focus(id) {
+            self.place_focus(None);
+            if let Some(i) = self.ordered_ids().iter().position(|s| *s == id) {
+                self.sidebar_scroll = self.sidebar_scroll.min(i);
+            }
+        }
+        if let Some(project) = self.active_project() {
+            self.collapsed.remove(&project);
+        }
+    }
+
+    /// The oldest open attention item whose session is known. It stays the oldest until the host
+    /// resolves it, so a repeated shortcut does not walk down the queue.
     pub fn oldest_attention(&self) -> Option<AttentionId> {
         self.attention
             .values()
+            .filter(|i| self.sessions.contains_key(&i.session))
             .min_by_key(|i| (i.ts_ms, i.id))
             .map(|i| i.id)
     }
@@ -2255,6 +2302,33 @@ impl State {
                 (dot, session_status(s.info.state), None)
             }
         }
+    }
+
+    /// Every session for Mission Control: those waiting for input, then the failed ones, then the
+    /// rest, each in sidebar order.
+    pub fn mission_sessions(&self) -> Vec<MissionSession> {
+        let mut rows: Vec<(Dot, MissionSession)> = self
+            .sidebar_order()
+            .into_iter()
+            .filter_map(|(id, _)| self.sessions.get(&id))
+            .map(|s| {
+                let (dot, status, agent) = self.dot_status_agent(s);
+                let row = MissionSession {
+                    id: s.info.id,
+                    project: s.info.group.clone().unwrap_or_default(),
+                    name: s.info.name.clone(),
+                    agent,
+                    status,
+                };
+                (dot, row)
+            })
+            .collect();
+        rows.sort_by_key(|(dot, _)| match dot {
+            Dot::Waiting => 0,
+            Dot::Failed => 1,
+            _ => 2,
+        });
+        rows.into_iter().map(|(_, row)| row).collect()
     }
 
     /// Share of the whole machine's CPU for `cpu_pct` (percent of one core).
@@ -3706,6 +3780,39 @@ mod tests {
     }
 
     #[test]
+    fn mission_control_lists_every_project_waiting_then_failed_first() {
+        let mut st = group_state(vec![
+            ginfo(1, "a1", Some("a")),
+            ginfo(2, "a2", Some("a")),
+            ginfo(3, "b1", Some("b")),
+            info(4, "plain"),
+        ]);
+        st.toggle_group("b");
+        st.apply(HostMsg::Agents(vec![
+            agent(1, 1, AgentState::Working),
+            agent(2, 3, AgentState::Failed),
+            agent(3, 4, AgentState::WaitingForInput),
+        ]));
+        let rows = st.mission_sessions();
+        let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, [sid(4), sid(3), sid(1), sid(2)]);
+        assert_eq!(
+            rows[1],
+            MissionSession {
+                id: sid(3),
+                project: "b".into(),
+                name: "b1".into(),
+                agent: Some("claude".into()),
+                status: "Failed".into(),
+            }
+        );
+        assert_eq!(
+            (rows[3].agent.as_deref(), rows[3].status.as_str()),
+            (None, "Shell")
+        );
+    }
+
+    #[test]
     fn view_model_rows_dots_and_attention_order() {
         let mut st = State::new();
         st.apply(HostMsg::Sessions(vec![
@@ -4140,13 +4247,108 @@ mod tests {
         assert_eq!(cwd("/srv/app").as_deref(), Some("/srv/app"));
     }
 
+    fn acked(id: u64) -> Option<Vec<ClientMsg>> {
+        Some(vec![ClientMsg::AckAttention {
+            id: AttentionId(id),
+        }])
+    }
+
     #[test]
     fn open_attention_focuses_and_acks() {
         let mut st = with_sessions(2);
         st.apply(HostMsg::Attention(item(4, 2, 10)));
         let out = st.open_attention(AttentionId(4));
         assert_eq!(st.focused, Some(sid(2)));
-        assert_eq!(out, vec![ClientMsg::AckAttention { id: AttentionId(4) }]);
+        assert_eq!(out, acked(4));
+    }
+
+    #[test]
+    fn open_attention_waits_for_the_host_before_moving_on() {
+        let mut st = with_sessions(3);
+        st.apply(HostMsg::Attention(item(5, 3, 20)));
+        st.apply(HostMsg::Attention(item(4, 2, 10)));
+        assert_eq!(st.oldest_attention(), Some(AttentionId(4)));
+        assert_eq!(st.open_attention(AttentionId(4)), acked(4));
+
+        st.focus(sid(1));
+        assert_eq!(st.oldest_attention(), Some(AttentionId(4)));
+        assert_eq!(st.open_attention(AttentionId(4)), None);
+        assert_eq!(st.ack(AttentionId(4)), None);
+        assert_eq!(st.focused, Some(sid(1)));
+
+        st.apply(HostMsg::AttentionResolved { id: AttentionId(4) });
+        assert_eq!(st.oldest_attention(), Some(AttentionId(5)));
+        assert_eq!(st.open_attention(AttentionId(5)), acked(5));
+        assert_eq!(st.focused, Some(sid(3)));
+    }
+
+    #[test]
+    fn stale_or_missing_attention_targets_are_not_acked() {
+        let mut st = with_sessions(2);
+        st.apply(HostMsg::Attention(item(4, 9, 10)));
+        st.apply(HostMsg::Attention(item(5, 2, 20)));
+        assert_eq!(st.oldest_attention(), Some(AttentionId(5)));
+        assert_eq!(st.open_attention(AttentionId(4)), None);
+        assert_eq!(st.open_attention(AttentionId(99)), None);
+        assert_eq!(st.ack(AttentionId(99)), None);
+        assert_eq!(st.focused, Some(sid(1)));
+    }
+
+    #[test]
+    fn a_session_leaving_the_list_takes_its_attention_with_it() {
+        let mut st = with_sessions(2);
+        st.apply(HostMsg::Attention(item(4, 2, 10)));
+        st.apply(HostMsg::Sessions(vec![info(1, "s1")]));
+        assert!(st.attention.is_empty());
+    }
+
+    #[test]
+    fn a_lost_connection_reveals_without_acking_and_reconnecting_starts_over() {
+        let mut st = with_sessions(2);
+        st.apply(HostMsg::Attention(item(4, 2, 10)));
+        st.open_attention(AttentionId(4));
+        st.focus(sid(1));
+        st.on_disconnected("lost".into());
+        assert_eq!(st.open_attention(AttentionId(4)), Some(Vec::new()));
+        assert_eq!(st.focused, Some(sid(2)));
+        st.set_host_features(&[]);
+        assert!(st.attention.is_empty());
+    }
+
+    #[test]
+    fn open_attention_reveals_a_hidden_nested_session_in_another_project() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("api")),
+            ginfo(2, "b", Some("web")),
+            ginfo(3, "c", Some("web")),
+            SessionInfo {
+                parent: Some(sid(3)),
+                ..ginfo(4, "sub", Some("web"))
+            },
+        ]));
+        st.focus(sid(2));
+        st.set_custom_tree(Node::Leaf(sid(2)));
+        st.focus(sid(1));
+        st.toggle_group("web");
+        st.apply(HostMsg::Attention(item(7, 4, 10)));
+
+        assert_eq!(st.open_attention(AttentionId(7)), acked(7));
+        assert_eq!(st.focused, Some(sid(4)));
+        assert_eq!(st.visible(), vec![sid(4)]);
+        assert!(!st.collapsed.contains("web"));
+    }
+
+    #[test]
+    fn open_attention_reveals_a_focused_session_that_is_off_screen() {
+        let mut st = with_sessions(2);
+        st.set_custom_tree(Node::Leaf(sid(2)));
+        assert_eq!(st.focused, Some(sid(1)));
+        assert_eq!(st.visible(), vec![sid(2)]);
+        st.apply(HostMsg::Attention(item(4, 1, 10)));
+
+        assert_eq!(st.open_attention(AttentionId(4)), acked(4));
+        assert_eq!(st.visible(), vec![sid(1)]);
     }
 
     #[test]
