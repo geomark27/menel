@@ -8,6 +8,8 @@
 //! OS-specific code: ALLOWED here (ADR-006), because the binary only makes sense on Linux.
 
 #[cfg(target_os = "linux")]
+mod login_path;
+#[cfg(target_os = "linux")]
 mod spike;
 #[cfg(target_os = "linux")]
 mod stdio;

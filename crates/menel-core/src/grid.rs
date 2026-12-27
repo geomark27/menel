@@ -141,6 +141,9 @@ pub struct Modes {
     pub sgr_mouse: bool,
     /// Focus in/out reporting (1004) is on.
     pub focus_reporting: bool,
+    /// Alternate scroll (1007) was turned off: the wheel must not become cursor keys. It is on
+    /// by default, hence the negative flag.
+    pub alt_scroll_off: bool,
 }
 
 /// Colours used to resolve a screen. Indexed colours 16–255 follow xterm's cube and ramp.

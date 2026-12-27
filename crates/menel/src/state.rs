@@ -3455,6 +3455,22 @@ mod tests {
     }
 
     #[test]
+    fn a_session_shown_again_keeps_its_mouse_modes() {
+        let mut st = with_sessions(2);
+        st.sync_attachments();
+        let mut host = AlacrittyEngine::new(80, 24);
+        host.feed(b"\x1b[?1049h\x1b[?1007l\x1b[?1003h\x1b[?1006h");
+        let vt = String::from_utf8(host.snapshot_vt()).unwrap();
+        st.focus(sid(2));
+        st.sync_attachments();
+        st.focus(sid(1));
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, &vt));
+        assert_eq!(st.session_modes(sid(1)), Some(host.modes()));
+        assert!(host.modes().mouse_reporting);
+    }
+
+    #[test]
     fn removing_the_focused_session_moves_the_focus() {
         let mut st = with_sessions(3);
         st.focus(sid(2));

@@ -59,6 +59,10 @@ an installed binary therefore has no function names: debug it with the unstrippe
 - **From PowerShell**, put the binaries on the path first:
   `$env:Path = "$env:LOCALAPPDATA\menel\bin;$env:Path"`.
 
+- **Programs in WSL sessions** are looked up in the `PATH` of your login shell, so `claude` or
+  `codex` need no full path in `spawn`, `menel.toml` or a profile. A program that cannot start
+  leaves the reason on the session's screen and ends it with exit code 127 (not found) or 126.
+
 ## `menel.toml`
 
 ```toml

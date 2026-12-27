@@ -3967,8 +3967,8 @@ impl App {
             }
         } else if modes.alt_screen {
             let n = self.wheel_notches(delta);
-            if n != 0 {
-                let bytes = input::wheel_arrows(n > 0, n.unsigned_abs(), modes);
+            let bytes = input::wheel_arrows(n > 0, n.unsigned_abs(), modes);
+            if !bytes.is_empty() {
                 self.send_to(id, bytes);
             }
         } else {
