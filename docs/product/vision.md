@@ -58,6 +58,13 @@ product it becomes:
 6. **Persistent sessions.** Reattach after closing the UI. A CLI (`menel-cli`) to list, attach to
    and close sessions.
 
+## Proposed workflow
+
+[Constellation (ADR-0026)](../adr/0026-native-orchestration.md) lets developers describe
+a goal once and reuse their preferred workflow across agents. MENEL coordinates visible
+child sessions, isolated worktrees and a single integration review. Developers can disable
+orchestration globally or per workspace.
+
 ## Non-goals (for now)
 
 - Building its own shell, its own AI agent or a chat panel.
