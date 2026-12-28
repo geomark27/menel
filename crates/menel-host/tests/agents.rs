@@ -432,6 +432,50 @@ fn notify_from_a_client_is_a_waiting_hint() {
 }
 
 #[test]
+fn explicit_reports_are_validated_broadcast_and_acknowledged() {
+    let host = Host::start("report", "", Limits::default());
+    let mut c = host.client("c");
+    let info = c.spawn(shell_spec("sh"));
+    let report = |session, kind: &str| ClientMsg::AgentReport {
+        session,
+        kind: kind.into(),
+        state: AgentState::Working,
+        message: None,
+    };
+    let rejected = |c: &Client, want: ErrorCode| {
+        c.expect("Error", |m| match m {
+            HostMsg::Error { code, .. } => {
+                assert_eq!(*code, want);
+                Some(())
+            }
+            HostMsg::AgentReportAccepted { .. } => panic!("report accepted"),
+            _ => None,
+        })
+    };
+
+    c.send(report(SessionId(999), "codex"));
+    rejected(&c, ErrorCode::UnknownSession);
+    c.send(report(info.id, "not valid"));
+    rejected(&c, ErrorCode::BadRequest);
+
+    c.send(report(info.id, "codex"));
+    let agent = c.detected("codex");
+    c.state(&agent, AgentState::Working);
+    c.expect("AgentReportAccepted", |m| {
+        matches!(m, HostMsg::AgentReportAccepted { session } if *session == info.id).then_some(())
+    });
+    c.send(report(info.id, "claude"));
+    rejected(&c, ErrorCode::BadRequest);
+
+    c.input(info.id, "exit 0\r");
+    c.expect("AgentGone", |m| {
+        matches!(m, HostMsg::AgentGone { agent: a } if *a == agent.id).then_some(())
+    });
+    c.send(report(info.id, "codex"));
+    rejected(&c, ErrorCode::BadRequest);
+}
+
+#[test]
 fn custom_template_detects_the_shell_and_ids_survive_a_restart() {
     if skip_without_proc_inspection() {
         return;

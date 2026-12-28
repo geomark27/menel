@@ -1013,3 +1013,86 @@ fn parallel_spawns_get_their_own_ids() {
         assert_eq!(row["id"].to_string(), id, "{name}");
     }
 }
+
+#[test]
+fn two_adapters_share_a_workspace_with_a_plain_shell() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let host = Host::start("reports");
+    let dir = workspace_dir("adapters", "demo");
+    let file = dir.join("menel.toml");
+    let mut plan = std::fs::read_to_string(&file).unwrap();
+    plan.push_str(&format!(
+        "\n[[session]]\nname = \"plain\"\ncommand = [\"{}\"]\n",
+        shell()
+    ));
+    std::fs::write(file, plan).unwrap();
+    let query = |args: &[&str]| -> Value {
+        let out = host.cli(args);
+        assert_eq!(out.code, 0, "{}", out.err);
+        serde_json::from_slice(&out.out).unwrap()
+    };
+    let up = || query(&["up", dir.to_str().unwrap(), "--json"]);
+    let first = up();
+    let id = |index: usize| first["sessions"][index]["id"].as_u64().unwrap();
+    let report = |session: u64, payload: Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_menel-cli"))
+            .args(["--host", &host.name, "report", "--json"])
+            .env("MENEL_SESSION_ID", session.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"session":session,"accepted":true})
+        );
+    };
+    let waiting = json!({"version":1,"agent":"codex","state":"waiting","message":"Review build?"});
+    report(id(0), waiting.clone());
+    report(
+        id(1),
+        json!({"version":1,"agent":"claude","state":"working"}),
+    );
+    report(id(0), waiting);
+    let agents = query(&["agents", "--json"]);
+    let agents = agents.as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    assert!(agents.iter().any(|a| a["session"] == id(0)
+        && a["kind"] == "codex"
+        && a["state"] == "waiting_for_input"));
+    assert!(
+        agents
+            .iter()
+            .any(|a| a["session"] == id(1) && a["kind"] == "claude" && a["state"] == "working")
+    );
+    let pending = query(&["attention", "--json"]);
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    assert_eq!(pending[0]["text"], "Review build?");
+    report(
+        id(0),
+        json!({"version":1,"agent":"codex","state":"working"}),
+    );
+    assert_eq!(query(&["attention", "--json"]), json!([]));
+    let again = up();
+    for i in 0..3 {
+        assert_eq!(again["sessions"][i]["id"], id(i));
+        assert_eq!(again["sessions"][i]["action"], "running");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

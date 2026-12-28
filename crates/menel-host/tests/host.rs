@@ -18,9 +18,9 @@ use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
 use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART, FEATURE_SCREEN,
-    FEATURE_WORKTREE_ADD, HostMsg, PROTOCOL_VERSION, ProjectColor, SeqCheck, SessionId,
-    SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1, FEATURE_GIT, FEATURE_RESTART,
+    FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, PROTOCOL_VERSION, ProjectColor, SeqCheck,
+    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -313,7 +313,8 @@ fn hello_and_version_mismatch() {
                     FEATURE_ADOPT,
                     FEATURE_RESTART,
                     FEATURE_SCREEN,
-                    FEATURE_WORKTREE_ADD
+                    FEATURE_WORKTREE_ADD,
+                    FEATURE_AGENT_REPORT_V1
                 ]
             );
             assert_eq!(host_pid, std::process::id());

@@ -17,7 +17,9 @@ use menel_agent::trace::TraceRecord;
 use menel_agent::{AgentTemplate, Detector, DetectorConfig, DetectorEvent, Proc, Signal};
 use menel_core::EngineEvent;
 use menel_core::signals::{Scanner, Signal as VtSignal};
-use menel_ipc::msg::{AgentId, AgentInfo, AttentionId, AttentionItem, HostMsg, Metrics, SessionId};
+use menel_ipc::msg::{
+    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, HostMsg, Metrics, SessionId,
+};
 
 use crate::TraceConfig;
 use crate::backend::ProcObservation;
@@ -153,7 +155,9 @@ impl Agents {
                 start_time: p.start_time,
             })
             .collect();
-        if let Some(r) = &mut self.recorder {
+        if self.detector.reported_kind(session).is_none()
+            && let Some(r) = &mut self.recorder
+        {
             // The header carries the ids as they were before this call.
             r.open(
                 session,
@@ -178,7 +182,7 @@ impl Agents {
             let rec = TraceRecord::Output { bytes: bytes.len() };
             self.trace(session, now_ms, Some(rec), &ev);
         }
-        if self.detector.has_agents(session) {
+        if self.detector.has_agents(session) && self.detector.reported_kind(session).is_none() {
             // Scan only while an agent could use the result (the scanner is cheap but the host
             // sees every byte of every session).
             let signals = self.scanners.entry(session).or_default().push(bytes);
@@ -304,6 +308,32 @@ impl Agents {
         self.apply(ev)
     }
 
+    /// An explicit state report, already validated; see [`Detector::on_report`].
+    pub fn on_report(
+        &mut self,
+        session: SessionId,
+        kind: &str,
+        state: AgentState,
+        message: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<HostMsg> {
+        // Reports are not a trace input, so a longer trace would not replay.
+        if let Some(r) = &mut self.recorder {
+            r.close(session);
+        }
+        self.scanners.remove(&session);
+        self.tails.remove(&session);
+        let ev = self
+            .detector
+            .on_report(session, kind, state, message, now_ms);
+        self.apply(ev)
+    }
+
+    /// Kind fixed by the session's first report, if it has reported.
+    pub fn reported_kind(&self, session: SessionId) -> Option<&str> {
+        self.detector.reported_kind(session)
+    }
+
     /// Periodic timer (about every 500 ms): quiet and idle windows, exit grace.
     pub fn tick(&mut self, now_ms: u64) -> Vec<HostMsg> {
         // Sessions that had an agent before the call get a `Tick` line.
@@ -417,7 +447,7 @@ impl Agents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use menel_ipc::msg::{AgentState, AttentionKind};
+    use menel_ipc::msg::AttentionKind;
 
     const S: SessionId = SessionId(1);
 
@@ -513,6 +543,63 @@ mod tests {
         let mut a = agents_with_claude();
         a.on_exit(S, None, true, 500);
         assert_eq!(a.attention()[0].kind, AttentionKind::Failed);
+    }
+
+    #[test]
+    fn a_report_replaces_inferred_agents_and_inference_stops() {
+        let mut a = agents_with_claude();
+        a.on_output(S, b"\x07", 100);
+        a.tick(3000);
+        let stale = a.attention()[0].id;
+        let out = a.on_report(S, "codex", AgentState::Working, None, 3100);
+        assert!(out.contains(&HostMsg::AttentionResolved { id: stale }));
+        assert!(out.contains(&HostMsg::AgentGone { agent: AgentId(1) }));
+        assert!(a.on_proc_tree(S, &claude_tree(), 3200).is_empty());
+        assert!(a.on_output(S, b"\x07", 3300).is_empty());
+        assert!(a.tick(60_000).is_empty());
+        let agents = a.agents();
+        assert_eq!(agents.len(), 1);
+        assert_eq!((agents[0].id, agents[0].pid), (AgentId(2), 0));
+        assert_eq!(agents[0].state, AgentState::Working);
+        assert_eq!(agents[0].confidence, menel_ipc::msg::Confidence::High);
+    }
+
+    #[test]
+    fn repeated_waiting_reports_alert_once_even_after_ack() {
+        let mut a = Agents::with_templates(Vec::new(), 1, 1);
+        let waiting = AgentState::WaitingForInput;
+        a.on_report(S, "codex", waiting, Some("Proceed?"), 0);
+        assert_eq!(a.attention()[0].text, "Proceed?");
+        let id = a.attention()[0].id;
+        a.on_ack(id);
+        assert!(
+            a.on_report(S, "codex", waiting, Some("Proceed?"), 10)
+                .is_empty()
+        );
+        a.on_report(S, "codex", waiting, Some("Which file?"), 20);
+        let next = a.attention()[0].id;
+        assert_ne!(next, id);
+        let out = a.on_report(S, "codex", AgentState::Working, None, 30);
+        assert!(out.contains(&HostMsg::AttentionResolved { id: next }));
+    }
+
+    #[test]
+    fn exit_after_a_reported_outcome_alerts_again_only_on_a_contradicting_failure() {
+        for (state, code, alerts) in [
+            (AgentState::Done, Some(0), 1),
+            (AgentState::Done, None, 1),
+            (AgentState::Failed, Some(0), 1),
+            (AgentState::Failed, Some(2), 1),
+            (AgentState::Done, Some(2), 2),
+            (AgentState::Working, Some(0), 1),
+        ] {
+            let mut a = Agents::with_templates(Vec::new(), 1, 1);
+            a.on_report(S, "codex", state, None, 0);
+            let out = a.on_exit(S, code, false, 10);
+            assert!(out.contains(&HostMsg::AgentGone { agent: AgentId(1) }));
+            assert_eq!(a.attention().len(), alerts, "{state:?} {code:?}");
+            assert!(a.agents().is_empty());
+        }
     }
 
     fn agents_with_prompt_hint() -> Agents {

@@ -168,6 +168,8 @@ from Mission Control leaves its requests pending.
 
 ## Review parallel work and resume a session
 
+For custom tools and provider hooks see [Agent reports v1](agent-reports.md).
+
 Run a review from the environment that owns the Git paths. For Linux worktrees in WSL
 use the Linux CLI and Linux paths. The review runs locally without a session host.
 
