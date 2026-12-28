@@ -1,4 +1,7 @@
-//! `worktree`: Git worktrees of a session's repository, added by the host (ADR-0023 §4).
+//! `worktree`: Git worktrees of a session's repository, added by the host (ADR-0023 §4), and
+//! the local, read-only review of linked worktrees.
+
+mod review;
 
 use std::time::{Duration, Instant};
 
@@ -14,8 +17,9 @@ const ADD_WAIT: Duration = Duration::from_secs(40);
 pub(crate) fn cmd_worktree(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     match args.split_first() {
         Some((sub, rest)) if sub == "add" => cmd_add(host, rest, io),
+        Some((sub, rest)) if sub == "review" => review::cmd_review(rest, io),
         _ => Err(CliError::usage(
-            "`worktree` needs the subcommand `add`; see `menel-cli worktree --help`",
+            "`worktree` needs the subcommand `add` or `review`; see `menel-cli worktree --help`",
         )),
     }
 }

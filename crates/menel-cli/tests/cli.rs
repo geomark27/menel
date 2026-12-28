@@ -377,6 +377,7 @@ fn help_and_version() {
     assert!(o.text().contains("Usage: menel-cli"));
     for cmd in [
         "ls",
+        "insights",
         "spawn",
         "attach",
         "dump",
@@ -556,6 +557,67 @@ fn spawn_group_and_parent() {
     let o = host.cli(&["spawn", "--parent", "999999", "--", shell()]);
     assert_eq!(o.code, 1);
     assert!(o.err.contains("no session 999999"), "{}", o.err);
+}
+
+#[test]
+fn insights_filters_by_project_and_matches_costs() {
+    let host = Host::start("insights");
+    for (name, group) in [("a", "web"), ("b", "web"), ("c", "ops")] {
+        let o = host.cli(&["spawn", "--name", name, "--group", group, "--", shell()]);
+        assert_eq!(o.code, 0, "{}", o.err);
+    }
+
+    let o = host.cli(&["insights", "--project", "web", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    let rows = v["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{v}");
+    assert!(rows.iter().all(|r| r["project"] == "web"), "{v}");
+    assert!(rows.iter().all(|r| r["cost"].is_null()), "{v}");
+    assert!(v["totals"]["reported_usd_micros"].is_null(), "{v}");
+    assert_eq!(v["totals"]["missing"], 2);
+    let (id, created) = (&rows[0]["id"], rows[0]["created_ms"].as_u64().unwrap());
+
+    let file = std::env::temp_dir().join(unique("costs"));
+    let path = file.to_str().unwrap();
+    let write = |created_ms: u64| {
+        std::fs::write(
+            &file,
+            format!(
+                r#"[{{"session_id":{id},"created_ms":{created_ms},"source":"reported","usd_micros":1500000}}]"#
+            ),
+        )
+        .unwrap();
+    };
+    write(created);
+    let o = host.cli(&["insights", "--project", "web", "--costs", path, "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    assert_eq!(v["sessions"][0]["cost"]["source"], "reported");
+    assert_eq!(v["totals"]["reported_usd_micros"], 1_500_000);
+    assert!(v["totals"]["estimated_usd_micros"].is_null(), "{v}");
+    assert_eq!(v["totals"]["missing"], 1);
+
+    // A cost of another project is left out of the totals.
+    let o = host.cli(&["insights", "--project", "ops", "--costs", path]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.text().contains("reported USD: unknown"), "{}", o.text());
+    assert!(
+        o.text().contains("sessions without cost: 1"),
+        "{}",
+        o.text()
+    );
+
+    write(created + 1);
+    let o = host.cli(&["insights", "--costs", path]);
+    assert_eq!(o.code, 1);
+    assert!(o.out.is_empty());
+    assert!(o.err.contains("stale"), "{}", o.err);
+    let _ = std::fs::remove_file(&file);
+
+    let o = host.cli(&["insights", "--costs", path]);
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("cost file"), "{}", o.err);
 }
 
 /// Writes a `menel.toml` with two long-running sessions and returns its directory.
