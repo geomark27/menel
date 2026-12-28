@@ -9,23 +9,23 @@ use super::canvas::Style;
 use super::vm::Dot;
 
 /// Window background; the sidebar and the right column are drawn straight on it.
-pub const VOID: Rgba = Rgba::hex(0x292929);
+pub const VOID: Rgba = Rgba::hex(0x1E1E1E);
 /// Surfaces: panes and the terminal in them, cards, the project block of the focused tab.
-pub const OBSIDIAN: Rgba = Rgba::hex(0x303030);
+pub const OBSIDIAN: Rgba = Rgba::hex(0x262626);
 /// What floats over the rest: palette, switcher, popovers, dropdowns, sheets.
-pub const ELEVATED: Rgba = Rgba::hex(0x383838);
+pub const ELEVATED: Rgba = Rgba::hex(0x303030);
 /// Hairlines, hover and selected rows, meter tracks, Secondary button fills.
-pub const NEBULA: Rgba = Rgba::hex(0x444444);
+pub const NEBULA: Rgba = Rgba::hex(0x3C3C3C);
 /// The selected segment, tracks of switches, separators that must show on NEBULA.
-pub const NEBULA_2: Rgba = Rgba::hex(0x4E4E4E);
+pub const NEBULA_2: Rgba = Rgba::hex(0x484848);
 /// Primary text (the brand's Starlight).
-pub const STAR: Rgba = Rgba::hex(0xE3E3E3);
+pub const STAR: Rgba = Rgba::hex(0xF2F2F2);
 /// Secondary text.
 pub const SILVER: Rgba = Rgba::hex(0xC0C0C0);
 /// Ended sessions and other inactive marks; 4.5:1 on OBSIDIAN and ELEVATED, so still readable.
-pub const DIM: Rgba = Rgba::hex(0xB2B2B2);
+pub const DIM: Rgba = Rgba::hex(0x999999);
 /// The functional accent: focus, the primary action, links, the symbol. Never decoration.
-pub const CYAN: Rgba = Rgba::hex(0x8FBBC0);
+pub const CYAN: Rgba = Rgba::hex(0x78CDD5);
 pub const WORKING: Rgba = Rgba::hex(0x5DB5A8);
 pub const WAITING: Rgba = Rgba::hex(0xCFAE74);
 pub const DONE: Rgba = Rgba::hex(0x9DBD8E);
