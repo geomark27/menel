@@ -11,6 +11,7 @@ pub mod calibrate;
 pub mod client;
 pub mod commands;
 pub mod format;
+mod insights;
 mod setup;
 mod update;
 mod wait;

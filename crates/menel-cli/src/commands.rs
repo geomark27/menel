@@ -36,6 +36,8 @@ Usage: menel-cli [--host NAME] <command> [args]
 
 Commands:
   ls [--json]                      list sessions with agents, CPU% and RSS
+  insights [--project NAME] [--costs FILE] [--json]
+                                   resources and costs per session
   spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] [--env K=V]... [--json] -- PROGRAM [ARGS...]
                                    start a session, print its id
   attach ID                        interactive attach (detach: Ctrl+] then d)
@@ -49,6 +51,8 @@ Commands:
   git ID [--json]                  show the Git state of a session's folder
   worktree add ID --branch B [--base REF] [--reuse] [--json]
                                    add a worktree in a session's repository, print its path
+  worktree review PARENT_PATH TRACK_PATH... [--json]
+                                   review local worktrees in integration order
   shutdown                         ask the host to exit
   start-host [--json]              start the host in the background if it is not running
   agents [--json]                  list detected agents
@@ -86,6 +90,9 @@ fn command_help(cmd: &str) -> Option<&'static str> {
         "ls" => {
             "Usage: menel-cli ls [--json]\n\nLists sessions: id, name, kind (native | wsl:<distro>), state, size, pid, agents and\nthe last CPU% and RSS (CPU% needs two metrics samples, waited for up to 1.5 s).\n--json prints one JSON array.\n"
         }
+        "insights" => {
+            "Usage: menel-cli insights [--project NAME] [--costs FILE] [--json]\n\nLists sessions with id, name, project, agents, CPU%, RSS (sampled as in `ls`), created_ms\nand cost with its source. --project NAME lists only the sessions of that project.\n\n--costs FILE is a local JSON array of\n{\"session_id\":N,\"created_ms\":N,\"source\":\"reported\"|\"estimated\",\"usd_micros\":N}\nwith non-negative integers. created_ms is the one this command prints. Exit 1 on an invalid\nrow, a repeated session_id, or a created_ms that differs from the session's (stale). Rows\nfor sessions the host does not list are ignored. A session without a row has an unknown\ncost, never zero. Totals cover the listed sessions, keep reported and estimated apart and\nare unknown when no session has that source; the number without a cost is shown too.\n--json prints {\"sessions\":[...],\"totals\":{\"reported_usd_micros\",\"estimated_usd_micros\",\n\"missing\"}}.\n"
+        }
         "spawn" => {
             "Usage: menel-cli spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] [--env K=V]... [--json] -- PROGRAM [ARGS...]\n\nStarts a session and prints only its id. Default size 120x32, or the current terminal size\nwhen stdout is a terminal. Exit 1 with the host's message when the spawn fails.\n--env K=V adds an environment variable and may be repeated. --json prints the created session\nas one JSON object instead of the id.\n--group G puts the session in project G.\n--parent ID opens the session as a sub-agent tab of ID: same project, and by default the same\nkind and folder (the folder only when the kind is the same). Agents use `--parent \"$MENEL_SESSION_ID\"`; from WSL call\n`menel-cli.exe` and pass the variable explicitly.\n"
         }
@@ -117,7 +124,7 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
             "Usage: menel-cli git ID [--json]\n\nPrints the Git state of the folder of session ID, as the host sees it: branch (or\n`detached at <head>`), head, upstream, ahead, behind, changed, root and whether the worktree\nis linked or the main one. A debugging aid; switching branches is done in the MENEL window.\nExit 1 when the folder is not in a repository, the session has not reported its folder yet,\nor the host is too old for Git (--json prints `null` for the first two and exits 0).\n"
         }
         "worktree" => {
-            "Usage: menel-cli worktree add ID --branch B [--base REF] [--reuse] [--json]\n\nAdds a Git worktree for branch B in the repository of session ID, in\n`<repo>.worktrees/<branch>` next to it, and prints its path. A branch that does not exist is\ncreated from --base. One that exists is refused unless --reuse is given: then its worktree\nis returned, or added if it has none, and --base is ignored. Nothing is overwritten or\ndeleted. --json prints {\"session\",\"branch\",\"base\",\"path\"}.\n"
+            "Usage: menel-cli worktree add ID --branch B [--base REF] [--reuse] [--json]\n       menel-cli worktree review PARENT_PATH TRACK_PATH... [--json]\n\nReview compares local paths in the same repository in the given order. Run it where Git\ncan access the paths. Overlapping files need review. Unresolved conflicts block integration.\nNo merge or publication is performed.\n\nAdds a Git worktree for branch B in the repository of session ID, in\n`<repo>.worktrees/<branch>` next to it, and prints its path. A branch that does not exist is\ncreated from --base. One that exists is refused unless --reuse is given: then its worktree\nis returned, or added if it has none, and --base is ignored. Nothing is overwritten or\ndeleted. --json prints {\"session\",\"branch\",\"base\",\"path\"}.\n"
         }
         "shutdown" => {
             "Usage: menel-cli shutdown\n\nAsks the host to exit and waits until it closes the connection.\n"
@@ -345,6 +352,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
     }
     match name {
         "ls" => cmd_ls(&host, rest, io),
+        "insights" => crate::insights::cmd_insights(&host, rest, io),
         "spawn" => cmd_spawn(&host, rest, io),
         "attach" => {
             let p = parse(name, rest, &[], &[])?;
@@ -497,82 +505,126 @@ impl MetricsTable {
     }
 }
 
+// ----- session sampling ------------------------------------------------------------------
+
+/// Sessions sorted by id, with their agents and metrics samples.
+pub(crate) struct Snapshot {
+    pub(crate) sessions: Vec<SessionInfo>,
+    agents: AgentTable,
+    metrics: MetricsTable,
+}
+
+impl Snapshot {
+    /// Waits up to 1.5 s for the two samples per active session that CPU% needs.
+    pub(crate) fn take(host: &str) -> Result<Snapshot, CliError> {
+        let mut c = Client::connect(host, "menel-cli")?;
+        let (mut sessions, side) = c.list()?;
+        sessions.sort_by_key(|s| s.id);
+        let mut agents = AgentTable::default();
+        let mut metrics = MetricsTable::default();
+        for (at, m) in &side {
+            agents.apply(m);
+            metrics.apply(*at, m);
+        }
+        let active: Vec<SessionId> = sessions
+            .iter()
+            .filter(|s| is_active(&s.state))
+            .map(|s| s.id)
+            .collect();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1500);
+        loop {
+            let metrics_done = active.iter().all(|id| metrics.cpu(*id).is_some());
+            let agents_done = agents.seen_snapshot || start.elapsed() >= Duration::from_millis(150);
+            if metrics_done && agents_done {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match c.recv(left) {
+                Recv::Msg((at, m)) => {
+                    agents.apply(&m);
+                    metrics.apply(at, &m);
+                }
+                Recv::Timeout | Recv::Closed => break,
+            }
+        }
+        Ok(Snapshot {
+            sessions,
+            agents,
+            metrics,
+        })
+    }
+
+    fn agents_of(&self, id: SessionId) -> impl Iterator<Item = &AgentInfo> {
+        self.agents.agents.values().filter(move |a| a.session == id)
+    }
+
+    /// `kind:state` of every agent of a session, `-` when it has none.
+    pub(crate) fn agents_cell(&self, id: SessionId) -> String {
+        let cells: Vec<String> = self
+            .agents_of(id)
+            .map(|a| format!("{}:{}", a.kind.0, format::agent_state_str(a.state)))
+            .collect();
+        if cells.is_empty() {
+            "-".into()
+        } else {
+            cells.join(",")
+        }
+    }
+
+    pub(crate) fn agents_json(&self, id: SessionId) -> Value {
+        self.agents_of(id)
+            .map(|a| {
+                json!({
+                    "id": a.id.0,
+                    "kind": a.kind.0,
+                    "state": format::agent_state_str(a.state),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn cpu(&self, id: SessionId) -> Option<f64> {
+        self.metrics.cpu(id)
+    }
+
+    /// CPU% with one decimal, for JSON.
+    pub(crate) fn cpu_rounded(&self, id: SessionId) -> Option<f64> {
+        self.cpu(id).map(|x| (x * 10.0).round() / 10.0)
+    }
+
+    pub(crate) fn rss(&self, id: SessionId) -> Option<u64> {
+        self.metrics.rss(id)
+    }
+}
+
 // ----- ls --------------------------------------------------------------------------------
 
 fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     let p = parse("ls", args, &["json"], &[])?;
     p.exact("ls", 0)?;
-    let mut c = Client::connect(host, "menel-cli")?;
-    let (mut sessions, side) = c.list()?;
-    sessions.sort_by_key(|s| s.id);
-    let mut agents = AgentTable::default();
-    let mut metrics = MetricsTable::default();
-    for (at, m) in &side {
-        agents.apply(m);
-        metrics.apply(*at, m);
-    }
-    let active: Vec<SessionId> = sessions
-        .iter()
-        .filter(|s| is_active(&s.state))
-        .map(|s| s.id)
-        .collect();
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(1500);
-    loop {
-        let metrics_done = active.iter().all(|id| metrics.cpu(*id).is_some());
-        let agents_done = agents.seen_snapshot || start.elapsed() >= Duration::from_millis(150);
-        if metrics_done && agents_done {
-            break;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match c.recv(left) {
-            Recv::Msg((at, m)) => {
-                agents.apply(&m);
-                metrics.apply(at, &m);
-            }
-            Recv::Timeout | Recv::Closed => break,
-        }
-    }
-    let agents_of = |id: SessionId| -> Vec<&AgentInfo> {
-        agents.agents.values().filter(|a| a.session == id).collect()
-    };
+    let snap = Snapshot::take(host)?;
     if p.flag("json") {
-        let arr: Vec<Value> = sessions
+        let arr: Vec<Value> = snap
+            .sessions
             .iter()
             .map(|s| {
                 let mut v = format::session_json(s);
-                v["agents"] = agents_of(s.id)
-                    .iter()
-                    .map(|a| {
-                        json!({
-                            "id": a.id.0,
-                            "kind": a.kind.0,
-                            "state": format::agent_state_str(a.state),
-                        })
-                    })
-                    .collect();
-                v["cpu_percent"] = json!(metrics.cpu(s.id).map(|x| (x * 10.0).round() / 10.0));
-                v["rss_bytes"] = json!(metrics.rss(s.id));
+                v["agents"] = snap.agents_json(s.id);
+                v["cpu_percent"] = json!(snap.cpu_rounded(s.id));
+                v["rss_bytes"] = json!(snap.rss(s.id));
                 v
             })
             .collect();
         return put(io.out, &format!("{}\n", Value::Array(arr)));
     }
-    let rows: Vec<Vec<String>> = sessions
+    let rows: Vec<Vec<String>> = snap
+        .sessions
         .iter()
         .map(|s| {
-            let ag = agents_of(s.id);
-            let ag = if ag.is_empty() {
-                "-".to_string()
-            } else {
-                ag.iter()
-                    .map(|a| format!("{}:{}", a.kind.0, format::agent_state_str(a.state)))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            };
             vec![
                 s.id.0.to_string(),
                 s.group.clone().unwrap_or_else(|| "-".into()),
@@ -582,9 +634,9 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
                 state_str(&s.state),
                 format!("{}x{}", s.size.cols, s.size.rows),
                 s.pid.map_or("-".into(), |p| p.to_string()),
-                ag,
-                metrics.cpu(s.id).map_or("-".into(), |x| format!("{x:.1}")),
-                metrics.rss(s.id).map_or("-".into(), format::bytes_str),
+                snap.agents_cell(s.id),
+                snap.cpu(s.id).map_or("-".into(), |x| format!("{x:.1}")),
+                snap.rss(s.id).map_or("-".into(), format::bytes_str),
                 s.cwd.clone().unwrap_or_else(|| "-".into()),
             ]
         })

@@ -166,6 +166,50 @@ Ctrl+Shift+A opens the oldest available request and acknowledges it. Repeated pr
 while that acknowledgement is pending leave the next request alone. Opening a session
 from Mission Control leaves its requests pending.
 
+## Review parallel work and resume a session
+
+Run a review from the environment that owns the Git paths. For Linux worktrees in WSL
+use the Linux CLI and Linux paths. The review runs locally without a session host.
+
+```sh
+menel-cli worktree review . ../shop.worktrees/api ../shop.worktrees/tests --json
+```
+
+The first path is the integration checkout. Pass linked worktrees of the same repository
+in the order you want to review them. MENEL compares committed changes since the common
+base and includes staged, unstaged and untracked paths. A possible overlap means you should
+inspect the files. A ready row only describes this path comparison. Review changes and run
+tests before merging. An unmerged index stops the queue with exit code 1 and blocks later
+tracks. Resolve the conflict in Git and run the review again. MENEL never merges for you.
+
+When reopening the window, MENEL tries to restore the last focused session in its saved
+project alongside the layout. An explicit workspace takes precedence. If the session
+disappeared, MENEL can select another pane in the project. This reuses host sessions and
+does not restart lost processes. A startup notice counts outstanding attention requests.
+Press Ctrl+Shift+A to open the oldest available one.
+
+### Session resources and optional costs
+
+```sh
+menel-cli insights --project shop-api --json
+menel-cli insights --project shop-api --costs costs.json
+```
+
+Use the first report to obtain each session's `id` and `created_ms`. The optional file
+contains one cumulative amount per session, expressed in millionths of a US dollar.
+The following sample represents a reported $1.25 and an estimated $0.08.
+
+```json
+[
+  {"session_id": 7, "created_ms": 1800000000000, "source": "reported", "usd_micros": 1250000},
+  {"session_id": 8, "created_ms": 1800000001000, "source": "estimated", "usd_micros": 80000}
+]
+```
+
+The CLI reads this file only when requested. It rejects duplicate IDs and mismatched
+creation times. Reported and estimated totals are separate. Sessions without a cost remain
+unknown. MENEL does not fetch provider invoices or infer prices from terminal output.
+
 ## Settings
 
 `Ctrl+,` (or **Settings** in the palette) opens a **Settings** tab after the session tabs. It has

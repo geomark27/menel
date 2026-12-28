@@ -48,7 +48,7 @@ use crate::general::{GeneralForm, Outcome as GeneralOutcome, Polled};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
 use crate::keys::{self, KillConfirm, Shortcut};
 use crate::layout::{self, Axis, DropZone, Node, Side};
-use crate::layout_store;
+use crate::layout_store::{self, SavedFocus};
 use crate::links;
 use crate::open_pane;
 use crate::palette::{self, Action, KnownItem, Outcome, Palette};
@@ -550,8 +550,10 @@ struct App {
     last_overhead: Option<Instant>,
     size: (u32, u32),
     failed: bool,
-    layouts_path: Option<PathBuf>,
+    layout_writer: Option<layout_store::Writer>,
     layouts_saved: (u64, Option<Instant>),
+    /// The focus `layouts.json` holds.
+    focus_saved: Option<SavedFocus>,
     layouts_save_due: Option<Instant>,
     resize_deadline: Option<Instant>,
 }
@@ -570,7 +572,11 @@ impl App {
         if let Some(path) = &layouts_path {
             state.set_saved_layouts(layout_store::load(path));
         }
+        if workspace.is_some() {
+            state.skip_focus_restore();
+        }
         let layouts_saved = (state.layouts_changed(), None);
+        let focus_saved = state.layouts_snapshot().focus;
         if !messages.is_empty() {
             state.set_banner(messages.join("; "), Instant::now());
         }
@@ -638,8 +644,9 @@ impl App {
             last_overhead: None,
             size: (1, 1),
             failed: false,
-            layouts_path,
+            layout_writer: layouts_path.map(layout_store::Writer::start),
             layouts_saved,
+            focus_saved,
             layouts_save_due: None,
             resize_deadline: None,
         }
@@ -795,6 +802,8 @@ impl App {
         if got_list {
             out.extend(self.start_workspace());
         }
+        // After the other startup banners, so none of them hides it.
+        self.state.announce_attention(Instant::now());
         if !self.restarts.is_empty() {
             out.extend(self.restarts.update(&self.state.infos()));
         }
@@ -1162,14 +1171,20 @@ impl App {
         self.redraw();
     }
 
-    /// Writes `layouts.json` when a layout changed since the last write. Unless `force`, at most
-    /// once a second: a change inside that window is written when it ends (`layouts_save_due`).
+    /// Writes `layouts.json` when a layout or the focus changed since the last write. Unless
+    /// `force`, at most once a second: a change inside that window is written when it ends
+    /// (`layouts_save_due`).
     fn save_layouts(&mut self, force: bool) {
-        let Some(path) = self.layouts_path.as_deref() else {
+        let Some(writer) = &self.layout_writer else {
             return;
         };
         let changed = self.state.layouts_changed();
-        if changed == self.layouts_saved.0 {
+        let layouts = changed != self.layouts_saved.0;
+        let focus = self
+            .state
+            .focus_memory()
+            .filter(|f| self.focus_saved.as_ref() != Some(f));
+        if !layouts && focus.is_none() {
             self.layouts_save_due = None;
             return;
         }
@@ -1178,10 +1193,20 @@ impl App {
             self.layouts_save_due = Some(next);
             return;
         }
-        self.layouts_save_due = None;
-        self.layouts_saved = (changed, Some(Instant::now()));
-        if let Err(e) = layout_store::save(path, &self.state.layouts_snapshot()) {
-            eprintln!("menel: cannot save {}: {e}", path.display());
+        let (update, saved) = match focus {
+            Some(focus) if !layouts => (layout_store::Update::Focus(focus.clone()), Some(focus)),
+            _ => {
+                let file = self.state.layouts_snapshot();
+                let saved = file.focus.clone();
+                (layout_store::Update::Layout(file), saved)
+            }
+        };
+        if writer.submit(update, force) {
+            self.focus_saved = saved;
+            self.layouts_saved = (changed, Some(Instant::now()));
+            self.layouts_save_due = None;
+        } else {
+            self.layouts_save_due = Some(Instant::now() + LAYOUTS_SAVE_EVERY);
         }
     }
 
@@ -4439,6 +4464,9 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.save_layouts(true);
+        if let Some(writer) = self.layout_writer.take() {
+            writer.finish();
+        }
         self.save_zoom();
     }
 

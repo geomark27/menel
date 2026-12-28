@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 
 use menel_ipc::msg::SessionId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::layout::{self, Axis, Layout, Node, Preset};
 
@@ -18,6 +18,12 @@ pub struct SavedFile {
     /// Keyed by project name; `""` is the ungrouped sessions.
     #[serde(default)]
     pub projects: BTreeMap<String, SavedLayout>,
+    #[serde(
+        default,
+        deserialize_with = "focus_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub focus: Option<SavedFocus>,
 }
 
 impl Default for SavedFile {
@@ -25,8 +31,23 @@ impl Default for SavedFile {
         SavedFile {
             version: VERSION,
             projects: BTreeMap::new(),
+            focus: None,
         }
     }
+}
+
+/// The last focused session and its project (`""` is the ungrouped sessions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedFocus {
+    pub project: String,
+    pub id: u64,
+    pub name: String,
+}
+
+/// A focus this build cannot read must not take the layouts down with it.
+fn focus_or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SavedFocus>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,6 +118,7 @@ pub fn to_saved(
     SavedFile {
         version: VERSION,
         projects,
+        focus: None,
     }
 }
 
@@ -172,6 +194,15 @@ pub fn restore_order(
         .collect()
 }
 
+/// The session of the saved focus, matched like a leaf.
+pub fn restore_focus(
+    focus: &SavedFocus,
+    sessions: &[(SessionId, Option<String>, String)],
+) -> Option<SessionId> {
+    let candidates = project_sessions(&focus.project, sessions);
+    take_session(focus.id, &focus.name, &candidates, &mut Vec::new())
+}
+
 fn project_sessions<'a>(
     project: &str,
     sessions: &'a [(SessionId, Option<String>, String)],
@@ -227,23 +258,34 @@ fn restore_node(
 }
 
 /// Missing file: empty, silently. Unreadable, invalid or another version: empty, with one line
-/// on stderr.
+/// on stderr and a `.json.bak` copy, because the next layout change overwrites the file.
 pub fn load(path: &Path) -> SavedFile {
+    read(path).unwrap_or_else(|reason| {
+        eprintln!("menel: ignoring {}: {reason}", path.display());
+        let _ = std::fs::copy(path, path.with_extension("json.bak"));
+        SavedFile::default()
+    })
+}
+
+fn read(path: &Path) -> Result<SavedFile, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return SavedFile::default(),
-        Err(e) => return ignored(path, &e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SavedFile::default()),
+        Err(e) => return Err(e.to_string()),
     };
     match serde_json::from_str::<SavedFile>(&text) {
-        Ok(f) if f.version == VERSION => f,
-        Ok(f) => ignored(path, &format!("unsupported version {}", f.version)),
-        Err(e) => ignored(path, &e.to_string()),
+        Ok(f) if f.version == VERSION => Ok(f),
+        Ok(f) => Err(format!("unsupported version {}", f.version)),
+        Err(e) => Err(e.to_string()),
     }
 }
 
-fn ignored(path: &Path, reason: &str) -> SavedFile {
-    eprintln!("menel: ignoring {}: {reason}", path.display());
-    SavedFile::default()
+/// Changes only the focus, so the layouts on disk stay as they are: the live ones may have lost
+/// leaves to sessions that are not back yet. A file that cannot be read is left alone.
+pub fn save_focus(path: &Path, focus: SavedFocus) -> io::Result<()> {
+    let mut file = read(path).map_err(io::Error::other)?;
+    file.focus = Some(focus);
+    save(path, &file)
 }
 
 /// Writes through a temp file and a rename, so a crash never leaves a half-written file.
@@ -257,6 +299,50 @@ pub fn save(path: &Path, file: &SavedFile) -> io::Result<()> {
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+pub enum Update {
+    Layout(SavedFile),
+    Focus(SavedFocus),
+}
+
+/// A single writer keeps focus-only updates ordered with full snapshots and disk I/O off
+/// the event loop. At most one additional update waits while a write is in progress.
+pub struct Writer {
+    tx: std::sync::mpsc::SyncSender<Update>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl Writer {
+    pub fn start(path: std::path::PathBuf) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            for update in rx {
+                let result = match update {
+                    Update::Layout(file) => save(&path, &file),
+                    Update::Focus(focus) => save_focus(&path, focus),
+                };
+                if let Err(e) = result {
+                    eprintln!("menel: cannot save {}: {e}", path.display());
+                }
+            }
+        });
+        Self { tx, worker }
+    }
+
+    /// A busy writer asks the next timer tick to retry with the latest state.
+    pub fn submit(&self, update: Update, exiting: bool) -> bool {
+        if exiting {
+            self.tx.send(update).is_ok()
+        } else {
+            self.tx.try_send(update).is_ok()
+        }
+    }
+
+    pub fn finish(self) {
+        drop(self.tx);
+        let _ = self.worker.join();
+    }
 }
 
 #[cfg(test)]
@@ -449,6 +535,55 @@ mod tests {
         let saved = saved_row(vec![sleaf(1, "a")]);
         let l = restore(&saved, "p", &[sess(1, Some("q"), "a")]);
         assert!(!l.custom);
+    }
+
+    fn sfocus(id: u64, name: &str) -> SavedFocus {
+        SavedFocus {
+            project: "p".into(),
+            id,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn saving_the_focus_keeps_the_layouts() {
+        let dir = std::env::temp_dir().join(format!("menel-layouts-focus-{}", std::process::id()));
+        let path = dir.join("layouts.json");
+        let mut file = SavedFile::default();
+        file.projects
+            .insert("p".into(), saved_row(vec![sleaf(1, "a"), sleaf(2, "b")]));
+        let writer = Writer::start(path.clone());
+        assert!(writer.submit(Update::Layout(file.clone()), false));
+        assert!(writer.submit(Update::Focus(sfocus(2, "b")), true));
+        writer.finish();
+        let loaded = load(&path);
+        assert_eq!(loaded.projects, file.projects);
+        assert_eq!(loaded.focus, Some(sfocus(2, "b")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_incompatible_file_is_backed_up_and_not_touched_by_the_focus() {
+        let dir = std::env::temp_dir().join(format!("menel-layouts-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layouts.json");
+        let newer = r#"{"version":2,"projects":{}}"#;
+        std::fs::write(&path, newer).unwrap();
+        assert!(save_focus(&path, sfocus(1, "a")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        assert_eq!(load(&path), SavedFile::default());
+        let backup = dir.join("layouts.json.bak");
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), newer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_focus_keeps_the_layouts() {
+        let text =
+            r#"{"version":1,"focus":{"id":"x"},"projects":{"p":{"preset":"Grid","custom":false}}}"#;
+        let file: SavedFile = serde_json::from_str(text).unwrap();
+        assert_eq!(file.focus, None);
+        assert!(file.projects.contains_key("p"));
     }
 
     #[test]

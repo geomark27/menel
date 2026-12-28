@@ -20,7 +20,7 @@ use menel_render::{GridSnapshot, Rect};
 
 use crate::input::{Key, Mods};
 use crate::layout::{self, DropZone, Layout, MAX_PANES, Node, Preset, Side};
-use crate::layout_store::{self, SavedFile, SavedLayout};
+use crate::layout_store::{self, SavedFile, SavedFocus, SavedLayout};
 use crate::links;
 use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
@@ -166,6 +166,12 @@ pub struct State {
     tab_order: BTreeMap<String, Vec<SessionId>>,
     unrestored: BTreeMap<String, SavedLayout>,
     restore_pending: bool,
+    saved_focus: Option<SavedFocus>,
+    /// Cleared when something else decides the focus, so `saved_focus` is not applied.
+    restore_focus: bool,
+    /// Full session lists received on this connection.
+    lists: u8,
+    attention_notice_due: bool,
     layouts_changed: u64,
     area: Option<(Rect, f32, (f32, f32))>,
     pub show_right_panel: bool,
@@ -481,6 +487,10 @@ impl State {
             tab_order: BTreeMap::new(),
             unrestored: BTreeMap::new(),
             restore_pending: false,
+            saved_focus: None,
+            restore_focus: false,
+            lists: 0,
+            attention_notice_due: false,
             layouts_changed: 0,
             area: None,
             show_right_panel: true,
@@ -554,6 +564,10 @@ impl State {
                 self.pending_acks
                     .retain(|id| self.attention.contains_key(id));
                 self.restore_saved_layouts();
+                // The host pushes its state after `Hello` and again for our `List`, so the
+                // second list means every open attention item of the first has arrived.
+                self.lists = self.lists.saturating_add(1);
+                self.attention_notice_due |= self.lists == 2;
                 if self
                     .focused
                     .is_some_and(|f| !self.sessions.contains_key(&f))
@@ -1052,6 +1066,8 @@ impl State {
         // The host replays every open item on connect; anything kept here may be resolved.
         self.attention.clear();
         self.pending_acks.clear();
+        self.lists = 0;
+        self.attention_notice_due = false;
         self.set_git_enabled(features.iter().any(|f| f == FEATURE_GIT));
         self.restart_enabled = features.iter().any(|f| f == FEATURE_RESTART);
     }
@@ -1624,13 +1640,83 @@ impl State {
                 .entry(project.clone())
                 .or_insert_with(|| saved.clone());
         }
+        file.focus = self.focus_memory().or_else(|| self.saved_focus.clone());
         file
+    }
+
+    /// The focused session as `layouts.json` remembers it.
+    pub fn focus_memory(&self) -> Option<SavedFocus> {
+        let info = &self.sessions.get(&self.focused?)?.info;
+        Some(SavedFocus {
+            project: info.group.clone().unwrap_or_default(),
+            id: info.id.0,
+            name: info.name.clone(),
+        })
+    }
+
+    /// Keeps the saved focus from being restored: the user asked to open something else.
+    pub fn skip_focus_restore(&mut self) {
+        self.restore_focus = false;
+    }
+
+    /// Focuses the saved session, or else the first one of its project. A custom layout keeps
+    /// its panes: only one of them can take the focus.
+    fn restore_saved_focus(&mut self, sessions: &[(SessionId, Option<String>, String)]) {
+        if !std::mem::take(&mut self.restore_focus)
+            || self.focused.is_some()
+            || self.pending_focus.is_some()
+        {
+            return;
+        }
+        let Some(saved) = &self.saved_focus else {
+            return;
+        };
+        let exact = layout_store::restore_focus(saved, sessions);
+        let panes = self
+            .layouts
+            .get(&saved.project)
+            .filter(|l| l.custom)
+            .and_then(|l| l.root.as_ref())
+            .map(layout::leaves);
+        self.focused = match panes {
+            Some(panes) => exact
+                .filter(|id| panes.contains(id))
+                .or_else(|| panes.first().copied()),
+            None => exact.or_else(|| self.project_tabs(&saved.project).first().copied()),
+        };
+    }
+
+    /// Says once per connection how many attention items were already open, after any banner
+    /// still showing. The queue itself is not touched.
+    pub fn announce_attention(&mut self, at: Instant) {
+        if !std::mem::take(&mut self.attention_notice_due) {
+            return;
+        }
+        let open = self
+            .attention
+            .values()
+            .filter(|i| self.sessions.contains_key(&i.session))
+            .count();
+        let notice = match open {
+            0 => return,
+            1 => "1 item needs attention · Ctrl+Shift+A opens it".to_owned(),
+            n => format!("{n} items need attention · Ctrl+Shift+A opens the oldest"),
+        };
+        let text = match &self.banner {
+            Some((old, since)) if at.saturating_duration_since(*since) < BANNER_TTL => {
+                format!("{old} · {notice}")
+            }
+            _ => notice,
+        };
+        self.set_banner(text, at);
     }
 
     /// Keeps `saved` until the first full session list, which is when the sessions to match are
     /// known.
     pub fn set_saved_layouts(&mut self, saved: SavedFile) {
         self.unrestored = saved.projects;
+        self.restore_focus = saved.focus.is_some();
+        self.saved_focus = saved.focus;
         self.restore_pending = true;
     }
 
@@ -1660,6 +1746,7 @@ impl State {
                 self.layouts.insert(project, l);
             }
         }
+        self.restore_saved_focus(&sessions);
     }
 
     fn active_layout_mut(&mut self) -> Option<&mut Layout> {
@@ -3428,6 +3515,119 @@ mod tests {
         again.set_saved_layouts(snap);
         again.apply(HostMsg::Sessions(vec![ginfo(1, "q", Some("g"))]));
         assert!(again.layouts.contains_key("g"));
+    }
+
+    fn remembering(project: &str, id: u64, name: &str) -> State {
+        let file = SavedFile {
+            focus: Some(SavedFocus {
+                project: project.into(),
+                id,
+                name: name.into(),
+            }),
+            ..SavedFile::default()
+        };
+        let mut st = State::new();
+        st.set_saved_layouts(file);
+        st
+    }
+
+    fn two_project_list() -> HostMsg {
+        HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("g")),
+            ginfo(2, "a", Some("h")),
+            ginfo(3, "b", Some("h")),
+        ])
+    }
+
+    #[test]
+    fn the_saved_focus_is_restored_and_attached_without_spawning() {
+        let mut st = remembering("h", 3, "b");
+        assert!(st.apply(two_project_list()).is_empty());
+        assert_eq!(st.focused, Some(sid(3)));
+        assert!(st.sync_attachments().contains(&ClientMsg::Attach {
+            session: sid(3),
+            from_seq: None,
+        }));
+        // Later lists do not bring the old focus back.
+        st.focus(sid(1));
+        st.apply(two_project_list());
+        assert_eq!(st.focused, Some(sid(1)));
+        assert_eq!(st.layouts_snapshot().focus, st.focus_memory());
+    }
+
+    #[test]
+    fn the_saved_focus_survives_new_ids_and_stays_in_its_project() {
+        let mut st = remembering("h", 40, "a");
+        st.apply(two_project_list());
+        assert_eq!(st.focused, Some(sid(2)));
+
+        let mut removed = remembering("h", 40, "gone");
+        removed.apply(two_project_list());
+        assert_eq!(removed.focused, Some(sid(2)));
+
+        let mut no_project = remembering("x", 3, "b");
+        no_project.apply(two_project_list());
+        assert_eq!(no_project.focused, Some(sid(1)));
+    }
+
+    #[test]
+    fn the_saved_focus_gives_way_to_an_explicit_request() {
+        let mut st = remembering("h", 3, "b");
+        st.skip_focus_restore();
+        st.apply(two_project_list());
+        assert_eq!(st.focused, Some(sid(1)));
+    }
+
+    #[test]
+    fn restoring_the_focus_keeps_the_custom_panes() {
+        use crate::layout_store::SavedNode;
+        let leaf = |id, name: &str| SavedNode::Leaf {
+            id,
+            name: name.into(),
+        };
+        let mut st = remembering("", 3, "shell-3");
+        st.unrestored.insert(
+            String::new(),
+            SavedLayout {
+                preset: Preset::Grid,
+                custom: true,
+                root: Some(SavedNode::Split {
+                    axis: layout::Axis::Row,
+                    weights: vec![0.5, 0.5],
+                    children: vec![leaf(1, "shell-1"), leaf(2, "shell-2")],
+                }),
+                order: Vec::new(),
+            },
+        );
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "shell-1"),
+            info(2, "shell-2"),
+            info(3, "shell-3"),
+        ]));
+        assert_eq!(st.focused, Some(sid(1)));
+        assert_eq!(st.visible(), vec![sid(1), sid(2)]);
+    }
+
+    #[test]
+    fn open_attention_items_are_announced_once_per_connection() {
+        let mut st = State::new();
+        let now = Instant::now();
+        let list = || HostMsg::Sessions(vec![info(1, "a")]);
+        st.set_host_features(&[]);
+        st.apply(list());
+        st.apply(HostMsg::Attention(item(4, 1, 0)));
+        st.announce_attention(now);
+        assert_eq!(st.banner, None);
+        st.apply(list());
+        st.set_banner("lost".into(), now);
+        st.announce_attention(now);
+        let text = "lost · 1 item needs attention · Ctrl+Shift+A opens it";
+        assert_eq!(st.banner.as_ref().map(|b| b.0.as_str()), Some(text));
+        assert_eq!(st.oldest_attention(), Some(AttentionId(4)));
+        st.banner = None;
+        st.apply(list());
+        st.announce_attention(now);
+        assert_eq!(st.banner, None);
     }
 
     #[test]
