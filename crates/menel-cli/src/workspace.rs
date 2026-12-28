@@ -15,15 +15,15 @@ use crate::commands::{AgentTable, Io, parse, put, spawn_and_wait};
 use crate::format::{self, is_active, state_str};
 
 /// A loaded workspace and its sessions resolved for this operating system.
-struct Loaded {
+pub(crate) struct Loaded {
     ws: Workspace,
-    declared: Vec<DeclaredSession>,
+    pub(crate) declared: Vec<DeclaredSession>,
 }
 
 /// Loads the workspace named by the optional positional argument, a PATH or the NAME of a file in
 /// the workspaces folder (default `.`); warnings go to stderr, any failure is a usage error
 /// (exit 2).
-fn load(pos: &[String], io: &mut Io) -> Result<Loaded, CliError> {
+pub(crate) fn load(pos: &[String], io: &mut Io) -> Result<Loaded, CliError> {
     let file = match pos.first() {
         Some(arg) => {
             let home = home(std::env::consts::OS, &|k| std::env::var(k).ok());

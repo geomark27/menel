@@ -31,6 +31,7 @@ mod layout_store;
 mod links;
 mod open_pane;
 mod palette;
+mod queue;
 mod restart;
 mod search;
 mod selection;

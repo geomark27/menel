@@ -74,6 +74,10 @@ Commands:
   down [PATH|NAME] [--forget] [--json]
                                    stop the sessions of a workspace
   status [PATH|NAME] [--json]      declared vs running sessions of a workspace
+  queue start PATH --parent ID --jobs N [--dry-run] [--json]
+                                   run a menel.toml's sessions as a queue, N at a time
+  queue status|pause|resume|clear --parent ID [--json]
+                                   inspect or control a session's queue
   update [--check] [--yes] [--json]
                                    check for a new MENEL release and install it
   setup path add|remove DIR | setup guest [FILE] [--distro NAME]
@@ -161,6 +165,9 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
         }
         "status" => {
             "Usage: menel-cli status [PATH|NAME] [--json]\n\nPATH or NAME (a workspace in <config>/workspaces/). Prints SESSION STATE ID AGENT for every\nsession declared in menel.toml (`not running` when\nthe host has none; children are indented with `↳`) and for the other sessions of the project `<workspace>` that are not declared\n(marked `(undeclared)`). Without a host every session is `not running` (exit 0).\n"
+        }
+        "queue" => {
+            "Usage: menel-cli queue start PATH --parent ID --jobs N [--dry-run] [--json]\n       menel-cli queue status|pause|resume|clear --parent ID [--json]\n\nstart queues the sessions of a menel.toml (PATH or NAME, as in `up`) as tracks under the\nparent session, in file order; the host runs up to N of them at a time, in the parent's\nproject. Nested sessions (`parent`) are refused. --dry-run works without a host and prints\nthe order, commands, arguments and folders, never environment variables; arguments are\nprinted as written.\n\nEvery subcommand needs a positive --parent and, except --dry-run, a running host (it is never\nstarted: exit 3). It waits up to 5 s for the host's receipt and prints the queue; --json\nprints {\"parent\",\"jobs\",\"paused\",\"tracks\":[{\"name\",\"session\",\"state\"}]} with state pending,\nbooting, running, succeeded or failed.\n"
         }
         "update" => {
             "Usage: menel-cli update [--check] [--yes] [--json]\n\nLooks for a newer MENEL release on GitHub and installs it into the folder of this\nmenel-cli. It stops the session host first only when the new release speaks another\nprotocol, which ends the running sessions; it says so and asks before doing it.\n  --check   only report whether a newer release exists\n  --yes     install without asking\n  --json    with --check: print {\"current\",\"latest\",\"restarts_host\",\"notes\"}\n"
@@ -436,6 +443,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
         "up" => crate::workspace::cmd_up(&host, rest, io),
         "down" => crate::workspace::cmd_down(&host, rest, io),
         "status" => crate::workspace::cmd_status(&host, rest, io),
+        "queue" => crate::queue::cmd_queue(&host, rest, io),
         "update" => crate::update::cmd_update(&host, rest, io),
         "setup" => crate::setup::cmd_setup(rest, io),
         _ => unreachable!("command_help covers every command"),

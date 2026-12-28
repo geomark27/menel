@@ -46,6 +46,14 @@ the agent provider. Use P0 as a manual trial. Keep its exit criteria unchanged.
   queue with owner-controlled merges and one final validation.
 - **P3:** Publish the adapter contract and verify interoperability across providers.
 
+### Constellation after P3
+
+[Host queues](adr/0028-host-queue.md) run independent child sessions from an explicitly
+started flat workspace. Verify bounded concurrency, client reconnection, manual pause,
+failure handling and resumption with the [queue guide](guide/alpha.md#run-a-queue-of-child-sessions).
+Automatic worktree preparation, dependency ordering and recovery across host restarts
+remain open.
+
 ### P0 integration
 
 Keep `feature/p0-stability-performance` in the primary checkout, based on `develop`.

@@ -18,9 +18,10 @@ use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
 use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1, FEATURE_GIT, FEATURE_RESTART,
-    FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, PROTOCOL_VERSION, ProjectColor, SeqCheck,
-    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1, FEATURE_GIT, FEATURE_QUEUE_V1,
+    FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, PROTOCOL_VERSION, ProjectColor,
+    QueueAction, QueueState, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec,
+    SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -314,7 +315,8 @@ fn hello_and_version_mismatch() {
                     FEATURE_RESTART,
                     FEATURE_SCREEN,
                     FEATURE_WORKTREE_ADD,
-                    FEATURE_AGENT_REPORT_V1
+                    FEATURE_AGENT_REPORT_V1,
+                    FEATURE_QUEUE_V1
                 ]
             );
             assert_eq!(host_pid, std::process::id());
@@ -2062,6 +2064,142 @@ fn backend_loss_marks_the_session_lost() {
     c.expect(|m| matches!(m, HostMsg::Error { .. }).then_some(()));
     drop(c);
     host.shutdown();
+}
+
+#[test]
+fn a_queue_outlives_its_client_and_pauses_on_failure() {
+    use std::sync::mpsc::Sender;
+
+    type Spawned = (SessionId, Sender<BackendEvent>);
+    struct Feed(Sender<Spawned>);
+
+    impl Backend for Feed {
+        fn name(&self) -> &'static str {
+            "feed"
+        }
+
+        fn spawn(
+            &self,
+            session: SessionId,
+            _: &SessionSpec,
+            events: Sender<BackendEvent>,
+        ) -> std::io::Result<Box<dyn SessionHandle>> {
+            self.0.send((session, events)).unwrap();
+            Ok(Box::new(IdleHandle))
+        }
+    }
+
+    fn exit((session, events): Spawned, code: i32) {
+        events
+            .send(BackendEvent::Exited {
+                session,
+                code: Some(code),
+            })
+            .unwrap();
+    }
+
+    fn wsl_spec(name: &str) -> SessionSpec {
+        SessionSpec {
+            kind: SessionKind::Wsl {
+                distro: "test".into(),
+            },
+            ..shell_spec(name)
+        }
+    }
+
+    fn queue(c: &mut Client, parent: SessionId, action: QueueAction) -> (bool, Vec<QueueState>) {
+        c.send(ClientMsg::Queue { parent, action });
+        c.expect(|m| match m {
+            HostMsg::QueueStatus { paused, tracks, .. } => {
+                Some((*paused, tracks.iter().map(|t| t.state).collect()))
+            }
+            HostMsg::Error { message, .. } => panic!("queue request failed: {message}"),
+            _ => None,
+        })
+    }
+
+    let (tx, rx) = channel();
+    let mut cfg = HostConfig::new(unique("queue"), std::env::temp_dir().join(unique("queue")));
+    cfg.guest = Some(Box::new(Feed(tx)));
+    let host = Host::start_config(cfg);
+    let mut a = host.client("a");
+    let parent = a.try_spawn(wsl_spec("parent")).unwrap().id;
+    let parent_events = rx.recv_timeout(WAIT).unwrap();
+    let start = || QueueAction::Start {
+        jobs: 1,
+        tracks: vec![wsl_spec("one"), wsl_spec("two"), wsl_spec("three")],
+    };
+    queue(&mut a, parent, start());
+    let first = rx.recv_timeout(WAIT).unwrap();
+    a.send(ClientMsg::Queue {
+        parent,
+        action: start(),
+    });
+    assert_eq!(expect_error(&mut a), ErrorCode::BadRequest);
+    drop(a);
+
+    exit(first, 0);
+    let second = rx.recv_timeout(WAIT).unwrap();
+    let mut b = host.client("b");
+    exit(second, 1);
+    b.expect(|m| {
+        matches!(
+            m,
+            HostMsg::SessionState {
+                state: SessionState::Exited(Some(1)),
+                ..
+            }
+        )
+        .then_some(())
+    });
+    let (paused, states) = queue(&mut b, parent, QueueAction::Status);
+    assert!(paused);
+    assert_eq!(
+        states,
+        [
+            QueueState::Succeeded,
+            QueueState::Failed,
+            QueueState::Pending
+        ]
+    );
+    assert!(rx.try_recv().is_err(), "a paused queue launches nothing");
+
+    queue(&mut b, parent, QueueAction::Resume);
+    let third = rx.recv_timeout(WAIT).unwrap();
+    queue(&mut b, parent, QueueAction::Resume);
+    b.send(ClientMsg::Queue {
+        parent,
+        action: QueueAction::Clear,
+    });
+    assert_eq!(expect_error(&mut b), ErrorCode::BadRequest);
+    assert!(rx.try_recv().is_err(), "a track is never launched twice");
+    exit(third, 0);
+    b.expect(|m| {
+        matches!(
+            m,
+            HostMsg::SessionState {
+                state: SessionState::Exited(Some(0)),
+                ..
+            }
+        )
+        .then_some(())
+    });
+    let (_, states) = queue(&mut b, parent, QueueAction::Clear);
+    assert!(states.is_empty());
+
+    queue(&mut b, parent, start());
+    let active = rx.recv_timeout(WAIT).unwrap();
+    exit(parent_events, 0);
+    b.expect(|m| matches!(m, HostMsg::SessionState { session, state: SessionState::Exited(_) } if *session == parent).then_some(()));
+    let active_id = active.0;
+    exit(active, 0);
+    b.expect(|m| matches!(m, HostMsg::SessionState { session, state: SessionState::Exited(_) } if *session == active_id).then_some(()));
+    let (_, states) = queue(&mut b, parent, QueueAction::Status);
+    assert!(states.is_empty());
+    assert!(
+        rx.try_recv().is_err(),
+        "parent exit cancels pending launches"
+    );
 }
 
 #[test]

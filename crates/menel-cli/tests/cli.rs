@@ -1096,3 +1096,152 @@ fn two_adapters_share_a_workspace_with_a_plain_shell() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Each CLI invocation disconnects. The host must retain the queue and own its progress.
+#[test]
+fn queue_refills_slots_and_pauses_without_killing_workers() {
+    use serde_json::{Value, json};
+    let host = Host::start("queue");
+    let parent = host.spawn_shell();
+    let dir = workspace_dir("tracks", "tracks");
+    let mut plan = String::from("[workspace]\nname = \"tracks\"\n");
+    for name in ["a", "b", "c", "d"] {
+        plan.push_str(&format!(
+            "\n[[session]]\nname = \"{name}\"\ncommand = [\"{}\"]\n",
+            shell()
+        ));
+    }
+    std::fs::write(dir.join("menel.toml"), plan).unwrap();
+    let start = || {
+        host.cli(&[
+            "queue",
+            "start",
+            dir.to_str().unwrap(),
+            "--parent",
+            &parent,
+            "--jobs",
+            "2",
+            "--json",
+        ])
+    };
+    let command = |action: &str| host.cli(&["queue", action, "--parent", &parent, "--json"]);
+    let observe = |states: [&str; 4]| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let o = command("status");
+            assert_eq!(o.code, 0, "{}", o.err);
+            let v = wait_json(&o);
+            let rows = v["tracks"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            assert!(
+                rows.iter()
+                    .filter(|r| matches!(r["state"].as_str(), Some("booting" | "running")))
+                    .count()
+                    <= 2
+            );
+            if rows.iter().zip(states).all(|(row, s)| row["state"] == s) {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "expected {states:?}, got {v}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let exit = |v: &Value, index: usize, code: u8| {
+        let id = v["tracks"][index]["session"].as_u64().unwrap().to_string();
+        let o = host.cli(&["send", &id, &format!("exit {code}\\r")]);
+        assert_eq!(o.code, 0, "{}", o.err);
+    };
+    let o = start();
+    assert_eq!(o.code, 0, "{}", o.err);
+    let first = observe(["running", "running", "pending", "pending"]);
+    assert_ne!(start().code, 0);
+    assert_ne!(command("clear").code, 0);
+    let id = first["tracks"][0]["session"].to_string();
+    let report = dir.join("done.json");
+    std::fs::write(
+        &report,
+        json!({"version":1,"agent":"test","state":"done"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        host.cli(&[
+            "report",
+            "--session",
+            &id,
+            "--file",
+            report.to_str().unwrap()
+        ])
+        .code,
+        0
+    );
+    assert_eq!(observe(["running", "running", "pending", "pending"]), first);
+    exit(&first, 0, 0);
+    let next = observe(["succeeded", "running", "running", "pending"]);
+    assert_eq!(next["tracks"][1]["session"], first["tracks"][1]["session"]);
+    assert_eq!(command("pause").code, 0);
+    exit(&next, 1, 0);
+    let paused = observe(["succeeded", "succeeded", "running", "pending"]);
+    assert_eq!(paused["paused"], true);
+    assert_eq!(command("resume").code, 0);
+    let last = observe(["succeeded", "succeeded", "running", "running"]);
+    exit(&last, 2, 0);
+    exit(&last, 3, 0);
+    observe(["succeeded"; 4]);
+    let sessions = ls_rows(&host);
+    assert_eq!(sessions.len(), 5);
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|r| r["parent"].as_u64() == Some(parent.parse().unwrap()))
+            .count(),
+        4
+    );
+    assert_eq!(command("clear").code, 0);
+    assert_eq!(wait_json(&command("status"))["tracks"], json!([]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn queue_failure_blocks_the_next_command_until_resume() {
+    let host = Host::start("failed-queue");
+    let parent = host.spawn_shell();
+    let dir = workspace_dir("failure", "fail");
+    let flag = if std::env::consts::OS == "windows" {
+        "/c"
+    } else {
+        "-c"
+    };
+    std::fs::write(dir.join("menel.toml"),format!(
+        "[workspace]\nname=\"fail\"\n[[session]]\nname=\"bad\"\ncommand=[\"{0}\",\"{flag}\",\"exit 3\"]\n[[session]]\nname=\"next\"\ncommand=[\"{0}\",\"{flag}\",\"exit 0\"]\n",shell()
+    )).unwrap();
+    let o = host.cli(&[
+        "queue",
+        "start",
+        dir.to_str().unwrap(),
+        "--parent",
+        &parent,
+        "--jobs",
+        "1",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    for state in ["pending", "succeeded"] {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let o = host.cli(&["queue", "status", "--parent", &parent, "--json"]);
+            assert_eq!(o.code, 0, "{}", o.err);
+            let v = wait_json(&o);
+            if v["tracks"][0]["state"] == "failed" && v["tracks"][1]["state"] == state {
+                if state == "pending" {
+                    assert_eq!(v["paused"], true);
+                    assert!(v["tracks"][1]["session"].is_null());
+                    assert_eq!(host.cli(&["queue", "resume", "--parent", &parent]).code, 0);
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "waiting for {state}: {v}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert_eq!(ls_rows(&host).len(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}

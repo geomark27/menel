@@ -26,6 +26,7 @@ mod git;
 pub mod guest;
 pub mod hostlog;
 pub mod local;
+mod queue;
 mod registry;
 mod server;
 pub mod state;

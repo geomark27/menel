@@ -90,6 +90,11 @@ pub enum Action {
     },
     /// `Restart` of every lost session (ADR-0018).
     RestartLost,
+    /// A command on the host queue of `parent`.
+    Queue {
+        parent: SessionId,
+        command: crate::queue::Command,
+    },
 }
 
 /// Result of a key press or click while the palette is open.
