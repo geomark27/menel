@@ -1,0 +1,14 @@
+[workspace]
+name = "queue-demo"
+
+[[session]]
+name = "git-version"
+command = ["git", "--version"]
+
+[[session]]
+name = "rust-version"
+command = ["rustc", "--version"]
+
+[[session]]
+name = "cargo-version"
+command = ["cargo", "--version"]

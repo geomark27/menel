@@ -11,7 +11,7 @@ use crate::input::{Key, Mods};
 use crate::keys::{self, Shortcut};
 use crate::settings::Section;
 use crate::shells::Distros;
-use crate::state::Here;
+use crate::state::{Here, MissionSession};
 use crate::switcher::{Branches, Seed, Switcher};
 use crate::view::vm::{FolderHit, PaletteItem, PaletteView};
 use crate::workspace;
@@ -38,6 +38,9 @@ pub enum Action {
         text: String,
     },
     OpenSwitcher,
+    /// Opens the list of every session, [`Palette::mission`].
+    MissionControl,
+    FocusSession(SessionId),
     GitSwitch {
         session: SessionId,
         branch: String,
@@ -87,6 +90,11 @@ pub enum Action {
     },
     /// `Restart` of every lost session (ADR-0018).
     RestartLost,
+    /// A command on the host queue of `parent`.
+    Queue {
+        parent: SessionId,
+        command: crate::queue::Command,
+    },
 }
 
 /// Result of a key press or click while the palette is open.
@@ -250,6 +258,11 @@ pub fn entries(
         EntryKind::Run(Action::AddToWorkspace),
     ));
     list.extend([
+        entry(
+            "Mission Control",
+            "",
+            EntryKind::Run(Action::MissionControl),
+        ),
         shortcut_entry("Next session", "Ctrl+Tab", Shortcut::NextSession),
         shortcut_entry("Previous session", "Ctrl+Shift+Tab", Shortcut::PrevSession),
         shortcut_entry("Split pane", "Ctrl+Shift+D", Shortcut::Split),
@@ -350,6 +363,19 @@ enum Mode {
     SaveAsName,
     ConfirmPaste { text: String, lines: usize },
     Switcher(Box<Switcher>),
+    Mission(Vec<MissionSession>),
+}
+
+/// Prompt of Mission Control; `view::palette` words its empty list after it.
+pub const MISSION_PROMPT: &str = "Mission Control";
+
+fn mission_hint(s: &MissionSession) -> String {
+    let project = (!s.project.is_empty()).then_some(s.project.as_str());
+    [project, s.agent.as_deref(), Some(s.status.as_str())]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Open palette state.
@@ -446,6 +472,63 @@ impl Palette {
             selected: 0,
             mode: Mode::Switcher(Box::new(Switcher::new(seed))),
             pick: Pick::Edit,
+        }
+    }
+
+    /// The palette opened on Mission Control: `sessions` in the order given, filtered by the
+    /// query. Enter or a click runs `Action::FocusSession`, Esc closes.
+    pub fn mission(sessions: Vec<MissionSession>) -> Self {
+        Self {
+            mode: Mode::Mission(sessions),
+            ..Self::new(Vec::new())
+        }
+    }
+
+    pub fn is_mission(&self) -> bool {
+        matches!(self.mode, Mode::Mission(_))
+    }
+
+    /// Replaces the sessions of an open Mission Control. The selection stays on its session when
+    /// the order changes, so Enter never jumps to one that just moved under it.
+    pub fn set_sessions(&mut self, sessions: Vec<MissionSession>) {
+        let Mode::Mission(current) = &self.mode else {
+            return;
+        };
+        if current == &sessions {
+            return;
+        }
+        let selected = self
+            .matching_sessions(current)
+            .get(self.selected)
+            .map(|s| s.id);
+        let at = selected.and_then(|id| {
+            self.matching_sessions(&sessions)
+                .iter()
+                .position(|s| s.id == id)
+        });
+        self.selected = at.unwrap_or(self.selected);
+        self.mode = Mode::Mission(sessions);
+    }
+
+    /// The sessions whose name, project, agent or status contain every query word.
+    fn matching_sessions<'a>(&self, sessions: &'a [MissionSession]) -> Vec<&'a MissionSession> {
+        let query = self.query.to_lowercase();
+        sessions
+            .iter()
+            .filter(|s| {
+                let text = format!("{} {}", s.name, mission_hint(s)).to_lowercase();
+                query.split_whitespace().all(|w| text.contains(w))
+            })
+            .collect()
+    }
+
+    fn choose_session(&self, index: usize) -> Outcome {
+        let Mode::Mission(sessions) = &self.mode else {
+            return Outcome::Stay;
+        };
+        match self.matching_sessions(sessions).get(index) {
+            Some(s) => Outcome::Run(Action::FocusSession(s.id)),
+            None => Outcome::Stay,
         }
     }
 
@@ -589,6 +672,7 @@ impl Palette {
                 | Mode::ConfirmPaste { .. }
                 | Mode::Switcher(_)
                 | Mode::SaveAsName
+                | Mode::Mission(_)
                 | Mode::Workspaces(_) => Outcome::Close,
                 Mode::WorkspaceName if self.entries.is_empty() => Outcome::Close,
                 Mode::WorkspaceName => {
@@ -628,6 +712,10 @@ impl Palette {
                 Mode::ConfirmPaste { .. } => self.choose_paste(self.selected),
                 Mode::Switcher(_) => Outcome::Stay,
                 Mode::Workspaces(_) => self.choose_workspace(self.selected),
+                Mode::Mission(sessions) => {
+                    let last = self.matching_sessions(sessions).len().saturating_sub(1);
+                    self.choose_session(self.selected.min(last))
+                }
                 Mode::Folder(_) => Outcome::Stay,
             },
             Key::Up => self.step(false),
@@ -674,6 +762,7 @@ impl Palette {
             Mode::ConfirmPaste { .. } => self.choose_paste(index),
             Mode::Switcher(sw) => sw.click(index),
             Mode::Workspaces(_) => self.choose_workspace(index),
+            Mode::Mission(_) => self.choose_session(index),
             Mode::Folder(fp) => fp.click(index),
             Mode::Rename | Mode::WorkspaceName | Mode::SaveAsName => Outcome::Stay,
         }
@@ -759,6 +848,26 @@ impl Palette {
                 switcher: None,
                 folder: None,
             },
+            Mode::Mission(sessions) => {
+                let items: Vec<PaletteItem> = self
+                    .matching_sessions(sessions)
+                    .into_iter()
+                    .map(|s| PaletteItem {
+                        label: s.name.clone(),
+                        hint: mission_hint(s),
+                    })
+                    .collect();
+                let selected = (!items.is_empty()).then(|| self.selected.min(items.len() - 1));
+                PaletteView {
+                    prompt: MISSION_PROMPT.to_owned(),
+                    query: self.query.clone(),
+                    placeholder: "Filter sessions · Enter jumps · Esc closes".to_owned(),
+                    items,
+                    selected,
+                    switcher: None,
+                    folder: None,
+                }
+            }
             Mode::Folder(fp) => PaletteView {
                 prompt: "Folder".to_owned(),
                 query: String::new(),
@@ -838,6 +947,16 @@ impl Palette {
         }
         if let Mode::Workspaces(Some(known)) = &self.mode {
             let len = (known.len() + usize::from(self.pick == Pick::Edit)).max(1);
+            let current = self.selected.min(len - 1);
+            self.selected = if down {
+                (current + 1) % len
+            } else {
+                (current + len - 1) % len
+            };
+            return Outcome::Stay;
+        }
+        if let Mode::Mission(sessions) = &self.mode {
+            let len = self.matching_sessions(sessions).len().max(1);
             let current = self.selected.min(len - 1);
             self.selected = if down {
                 (current + 1) % len
@@ -968,8 +1087,8 @@ mod tests {
     fn windows_and_linux_lists() {
         let win = entries("wsl", &[], "windows", None, false);
         let lin = entries("bash", &[], "linux", None, false);
-        assert_eq!(win.len(), 34);
-        assert_eq!(lin.len(), 30);
+        assert_eq!(win.len(), 35);
+        assert_eq!(lin.len(), 31);
         assert_eq!(win[0].label, "New session");
         assert_eq!(win[0].hint, "");
         assert_eq!(win[1].label, "New session: WSL");
@@ -1186,7 +1305,7 @@ mod tests {
     #[test]
     fn filters_by_words_ignoring_case() {
         let mut p = palette();
-        assert_eq!(p.view().items.len(), 34);
+        assert_eq!(p.view().items.len(), 35);
         type_text(&mut p, "ZOOM");
         assert_eq!(labels(&p), ["Zoom in", "Zoom out", "Reset zoom"]);
         type_text(&mut p, " rE");
@@ -1207,7 +1326,7 @@ mod tests {
         let mut p = palette();
         assert_eq!(p.view().selected, Some(0));
         assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
-        assert_eq!(p.view().selected, Some(33));
+        assert_eq!(p.view().selected, Some(34));
         p.key(&Key::Down, NONE);
         assert_eq!(p.view().selected, Some(0));
         p.key(&Key::Down, NONE);
@@ -1723,6 +1842,86 @@ mod tests {
         empty.set_workspaces(Vec::new());
         assert!(labels(&empty).is_empty());
         assert_eq!(empty.key(&Key::Enter, NONE), Outcome::Stay);
+    }
+
+    fn mission_session(id: u64, project: &str, name: &str, status: &str) -> MissionSession {
+        MissionSession {
+            id: SessionId(id),
+            project: project.into(),
+            name: name.into(),
+            agent: (status != "Shell").then(|| "claude".into()),
+            status: status.into(),
+        }
+    }
+
+    fn mission_sessions() -> Vec<MissionSession> {
+        vec![
+            mission_session(1, "api", "review", "Waiting"),
+            mission_session(2, "web", "build", "Working"),
+            mission_session(3, "", "plain", "Shell"),
+        ]
+    }
+
+    fn jumps_to(id: u64) -> Outcome {
+        Outcome::Run(Action::FocusSession(SessionId(id)))
+    }
+
+    #[test]
+    fn the_mission_control_entry_is_listed() {
+        let mut p = palette();
+        type_text(&mut p, "mission");
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::MissionControl)
+        );
+    }
+
+    #[test]
+    fn mission_control_shows_project_agent_status_and_name() {
+        let v = Palette::mission(mission_sessions()).view();
+        assert_eq!(v.prompt, MISSION_PROMPT);
+        let rows: Vec<_> = v
+            .items
+            .iter()
+            .map(|i| (i.label.as_str(), i.hint.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("review", "api · claude · Waiting"),
+                ("build", "web · claude · Working"),
+                ("plain", "Shell"),
+            ]
+        );
+    }
+
+    #[test]
+    fn mission_control_filters_on_every_column_and_jumps() {
+        let mut p = Palette::mission(mission_sessions());
+        type_text(&mut p, "WEB working");
+        assert_eq!(labels(&p), ["build"]);
+        assert_eq!(p.key(&Key::Enter, NONE), jumps_to(2));
+        assert_eq!(p.click(0), jumps_to(2));
+        assert_eq!(p.click(1), Outcome::Stay);
+        type_text(&mut p, "zzz");
+        assert_eq!(p.view().selected, None);
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
+        assert_eq!(p.key(&Key::Down, NONE), Outcome::Stay);
+        assert_eq!(p.key(&Key::Escape, NONE), Outcome::Close);
+    }
+
+    #[test]
+    fn mission_control_keeps_the_selected_session_across_updates() {
+        let mut p = Palette::mission(mission_sessions());
+        p.key(&Key::Down, NONE);
+        let mut reordered = mission_sessions();
+        reordered.rotate_left(1);
+        p.set_sessions(reordered);
+        assert_eq!(p.view().selected, Some(0));
+        assert_eq!(p.key(&Key::Enter, NONE), jumps_to(2));
+        p.key(&Key::Up, NONE);
+        p.set_sessions(vec![mission_session(9, "api", "new", "Failed")]);
+        assert_eq!(p.key(&Key::Enter, NONE), jumps_to(9), "clamped");
     }
 
     fn known() -> Vec<KnownItem> {

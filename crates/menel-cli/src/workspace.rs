@@ -1,6 +1,6 @@
 //! Workspace commands: `up`, `down` and `status` over a `menel.toml`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use menel_client::{HostLaunch, ensure_host};
@@ -15,15 +15,15 @@ use crate::commands::{AgentTable, Io, parse, put, spawn_and_wait};
 use crate::format::{self, is_active, state_str};
 
 /// A loaded workspace and its sessions resolved for this operating system.
-struct Loaded {
+pub(crate) struct Loaded {
     ws: Workspace,
-    declared: Vec<DeclaredSession>,
+    pub(crate) declared: Vec<DeclaredSession>,
 }
 
 /// Loads the workspace named by the optional positional argument, a PATH or the NAME of a file in
 /// the workspaces folder (default `.`); warnings go to stderr, any failure is a usage error
 /// (exit 2).
-fn load(pos: &[String], io: &mut Io) -> Result<Loaded, CliError> {
+pub(crate) fn load(pos: &[String], io: &mut Io) -> Result<Loaded, CliError> {
     let file = match pos.first() {
         Some(arg) => {
             let home = home(std::env::consts::OS, &|k| std::env::var(k).ok());
@@ -62,13 +62,53 @@ struct UpRow {
     skipped: bool,
 }
 
+/// Launch slots of `up --max-active`, shared by the real run and the dry run.
+struct Batch {
+    /// `None`: no limit.
+    free: Option<usize>,
+    deferred: HashSet<String>,
+}
+
+impl Batch {
+    fn new(items: &[PlanItem], max_active: Option<usize>) -> Self {
+        // Counted up front: a running session holds its slot wherever it sits in the plan.
+        let running = items
+            .iter()
+            .filter(|i| matches!(i.action, Action::Running(_)))
+            .count();
+        Batch {
+            free: max_active.map(|m| m.saturating_sub(running)),
+            deferred: HashSet::new(),
+        }
+    }
+
+    /// Whether this launch must wait, because no slot is free or its parent waits.
+    fn defer(&mut self, name: &str, parent: Option<&str>) -> bool {
+        let wait = self.free == Some(0) || parent.is_some_and(|p| self.deferred.contains(p));
+        if wait {
+            self.deferred.insert(name.to_string());
+        }
+        wait
+    }
+
+    /// Takes the slot of a launch that succeeded; a refused one leaves it free.
+    fn started(&mut self) {
+        if let Some(n) = &mut self.free {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
 /// Walks the plan parents-first. A child spawns with `parent` set to the id of its parent
-/// (running or just started); when the parent has no id it is skipped, which in turn skips its
-/// own children. `spawn` returns `Ok(Err(msg))` for a refusal by the host.
+/// (running or just started); when the parent failed it is skipped, which in turn skips its
+/// own children. Launches over `max_active` are deferred without an error. `spawn` returns
+/// `Ok(Err(msg))` for a refusal by the host.
 fn run_plan(
     items: Vec<PlanItem>,
+    max_active: Option<usize>,
     mut spawn: impl FnMut(&SessionSpec) -> Result<Result<SessionId, String>, CliError>,
 ) -> Result<Vec<UpRow>, CliError> {
+    let mut batch = Batch::new(&items, max_active);
     let mut ids: HashMap<String, SessionId> = HashMap::new();
     let mut rows = Vec::new();
     for item in items {
@@ -90,16 +130,25 @@ fn run_plan(
                     Some(p) => ids.get(p).copied().map(Some),
                     None => Some(None),
                 };
+                let waits_on_parent = item
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| batch.deferred.contains(p));
                 match parent {
-                    None => {
+                    None if !waits_on_parent => {
                         row.action = "skipped: parent failed".into();
                         row.error = Some("parent failed".into());
                         row.skipped = true;
                     }
-                    Some(parent) => {
-                        spec.parent = parent;
+                    _ if batch.defer(&item.name, item.parent.as_deref()) => {
+                        row.action = "deferred".into();
+                    }
+                    // A parent without an id failed or was deferred, both handled above.
+                    parent => {
+                        spec.parent = parent.flatten();
                         match spawn(&spec)? {
                             Ok(id) => {
+                                batch.started();
                                 row.action = "started".into();
                                 row.id = Some(id.0);
                                 ids.insert(item.name, id);
@@ -132,18 +181,171 @@ fn kill_order(declared: &[DeclaredSession], active: &[&SessionInfo]) -> Vec<Sess
     v.into_iter().map(|s| s.id).collect()
 }
 
+/// One row of the `up --dry-run` report. It has no environment field, so none can be printed.
+struct PlannedRow {
+    name: String,
+    action: &'static str,
+    id: Option<u64>,
+    parent: Option<String>,
+    kind: String,
+    /// `None` for a running session: the host does not report what it was launched with.
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    cwd: Option<String>,
+}
+
+fn planned_rows(
+    items: Vec<PlanItem>,
+    existing: &[SessionInfo],
+    max_active: Option<usize>,
+) -> Vec<PlannedRow> {
+    let mut batch = Batch::new(&items, max_active);
+    items
+        .into_iter()
+        .map(|item| match item.action {
+            Action::Running(id) => {
+                let live = existing.iter().find(|s| s.id == id);
+                PlannedRow {
+                    name: item.name,
+                    action: "running",
+                    id: Some(id.0),
+                    parent: item.parent,
+                    kind: live.map_or("-".into(), |s| format::kind_str(&s.kind)),
+                    program: None,
+                    args: None,
+                    cwd: live.and_then(|s| s.cwd.clone()),
+                }
+            }
+            Action::Spawn(spec) => {
+                let action = if batch.defer(&item.name, item.parent.as_deref()) {
+                    "deferred"
+                } else {
+                    batch.started();
+                    "start"
+                };
+                PlannedRow {
+                    name: item.name,
+                    action,
+                    id: None,
+                    parent: item.parent,
+                    kind: format::kind_str(&spec.kind),
+                    program: Some(spec.program),
+                    args: Some(spec.args),
+                    cwd: spec.cwd,
+                }
+            }
+        })
+        .collect()
+}
+
+/// The host's sessions and whether it is running, without starting it.
+fn list_if_running(host: &str) -> Result<(Vec<SessionInfo>, bool), CliError> {
+    match Client::connect(host, "menel-cli") {
+        Ok(mut c) => Ok((c.list()?.0, true)),
+        Err(ClientError::NoHost(_)) => Ok((Vec::new(), false)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `up --dry-run`: reports the plan of `up`. It only lists sessions, and never starts the host.
+fn dry_run(
+    host: &str,
+    l: &Loaded,
+    max_active: Option<usize>,
+    as_json: bool,
+    io: &mut Io,
+) -> Result<(), CliError> {
+    let (existing, host_running) = list_if_running(host)?;
+    let rows = planned_rows(plan(&l.declared, &existing), &existing, max_active);
+    let would_start_host = !host_running && max_active != Some(0);
+    if as_json {
+        let sessions: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "name": r.name,
+                    "action": r.action,
+                    "id": r.id,
+                    "parent": r.parent,
+                    "kind": r.kind,
+                    "program": r.program,
+                    "args": r.args,
+                    "cwd": r.cwd,
+                })
+            })
+            .collect();
+        return put(
+            io.out,
+            &format!(
+                "{}\n",
+                json!({"dry_run": true, "would_start_host": would_start_host, "sessions": sessions})
+            ),
+        );
+    }
+    if would_start_host {
+        put(io.out, "would start host\n")?;
+    }
+    let dash = || "-".to_string();
+    let table: Vec<Vec<String>> = rows
+        .into_iter()
+        .map(|r| {
+            vec![
+                r.name,
+                r.action.to_string(),
+                r.id.map_or_else(dash, |i| i.to_string()),
+                r.parent.unwrap_or_else(dash),
+                r.kind,
+                r.program.unwrap_or_else(dash),
+                // A JSON array keeps argument boundaries, and a multi-line one on its row.
+                r.args.map_or_else(dash, |a| json!(a).to_string()),
+                r.cwd.unwrap_or_else(dash),
+            ]
+        })
+        .collect();
+    put(
+        io.out,
+        &format::render_table(
+            &[
+                "SESSION", "ACTION", "ID", "PARENT", "KIND", "PROGRAM", "ARGS", "CWD",
+            ],
+            &table,
+        ),
+    )
+}
+
 pub(crate) fn cmd_up(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
-    let p = parse("up", args, &["json"], &[])?;
+    let p = parse("up", args, &["dry-run", "json"], &["max-active"])?;
     at_most_one("up", &p)?;
+    let max_active = p.num::<usize>("max-active")?;
     let l = load(&p.pos, io)?;
+    if p.flag("dry-run") {
+        return dry_run(host, &l, max_active, p.flag("json"), io);
+    }
+    if max_active == Some(0) {
+        let (existing, _) = list_if_running(host)?;
+        let rows = run_plan(plan(&l.declared, &existing), max_active, |_| {
+            Err(CliError::error("no launch slot"))
+        })?;
+        return report_up(&rows, None, p.flag("json"), io);
+    }
     let launch = HostLaunch::default_for(host)?;
     let (mut c, started) = ensure_host(host, "menel-cli", &launch, Duration::from_secs(5))?;
     let (existing, _) = c.list()?;
-    let rows = run_plan(plan(&l.declared, &existing), |spec| {
+    let rows = run_plan(plan(&l.declared, &existing), max_active, |spec| {
         spawn_and_wait(&mut c, spec).map(|r| r.map(|i| i.id))
     })?;
+    report_up(&rows, started.then_some(c.host_pid), p.flag("json"), io)
+}
+
+/// Prints the result of `up`; `started_pid` is set when this run started the host.
+fn report_up(
+    rows: &[UpRow],
+    started_pid: Option<u32>,
+    as_json: bool,
+    io: &mut Io,
+) -> Result<(), CliError> {
     let failed = rows.iter().any(|r| r.error.is_some());
-    if p.flag("json") {
+    if as_json {
         let sessions: Vec<Value> = rows
             .iter()
             .map(|r| {
@@ -159,12 +361,12 @@ pub(crate) fn cmd_up(host: &str, args: &[String], io: &mut Io) -> Result<(), Cli
             io.out,
             &format!(
                 "{}\n",
-                json!({"host_started": started, "sessions": sessions})
+                json!({"host_started": started_pid.is_some(), "sessions": sessions})
             ),
         )?;
     } else {
-        if started {
-            put(io.out, &format!("host started (pid {})\n", c.host_pid))?;
+        if let Some(pid) = started_pid {
+            put(io.out, &format!("host started (pid {pid})\n"))?;
         }
         let table: Vec<Vec<String>> = rows
             .iter()
@@ -424,7 +626,7 @@ mod tests {
             spawn_item("c", Some("r")),
         ];
         let mut next = 10;
-        let rows = run_plan(items, |spec| {
+        let rows = run_plan(items, None, |spec| {
             seen.push((spec.name.clone(), spec.parent));
             next += 1;
             Ok(Ok(SessionId(next)))
@@ -450,7 +652,7 @@ mod tests {
             spawn_item("g", Some("c")),
             spawn_item("x", None),
         ];
-        let rows = run_plan(items, |spec| {
+        let rows = run_plan(items, None, |spec| {
             let name = spec.name.clone();
             spawned.push(name.clone());
             Ok(if name == "p" {
@@ -469,6 +671,63 @@ mod tests {
         }
         assert_eq!(rows[3].action, "started");
         assert_eq!(rows[3].id, Some(7));
+    }
+
+    #[test]
+    fn launches_over_the_limit_are_deferred_with_their_children() {
+        let items = || {
+            vec![
+                spawn_item("a", None),
+                spawn_item("b", None),
+                spawn_item("c", Some("b")),
+                // Running after the spawns in the plan, yet it holds a slot.
+                running_item("r", 50, None),
+            ]
+        };
+        let mut spawned = Vec::new();
+        let rows = run_plan(items(), Some(2), |spec| {
+            spawned.push(spec.name.clone());
+            Ok(Ok(SessionId(1)))
+        })
+        .unwrap();
+        assert_eq!(spawned, ["a"]);
+        let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
+        assert_eq!(actions, ["started", "deferred", "deferred", "running"]);
+        assert!(rows.iter().all(|r| r.error.is_none()));
+
+        let planned: Vec<&str> = planned_rows(items(), &[], Some(2))
+            .iter()
+            .map(|r| r.action)
+            .collect();
+        assert_eq!(planned, ["start", "deferred", "deferred", "running"]);
+    }
+
+    #[test]
+    fn a_refused_launch_leaves_its_slot_free() {
+        let items = vec![
+            spawn_item("p", None),
+            spawn_item("c", Some("p")),
+            spawn_item("x", None),
+            spawn_item("y", None),
+        ];
+        let rows = run_plan(items, Some(1), |spec| {
+            Ok(if spec.name == "p" {
+                Err("refused".to_string())
+            } else {
+                Ok(SessionId(7))
+            })
+        })
+        .unwrap();
+        let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            [
+                "failed: refused",
+                "skipped: parent failed",
+                "started",
+                "deferred"
+            ]
+        );
     }
 
     fn info(id: u64, name: &str, declared: bool) -> SessionInfo {

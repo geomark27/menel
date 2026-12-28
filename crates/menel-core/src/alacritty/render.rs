@@ -16,8 +16,8 @@ const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
 /// Attenuation applied to dim colours (SGR 2 and the `Dim*` named colours).
 fn dim(c: OutRgb) -> OutRgb {
-    // 0.66 as 169/256.
-    let f = |v: u8| ((u16::from(v) * 169) >> 8) as u8;
+    // Keep 80% intensity so cyan remains legible on graphite.
+    let f = |v: u8| (u16::from(v) * 4 / 5) as u8;
     OutRgb {
         r: f(c.r),
         g: f(c.g),

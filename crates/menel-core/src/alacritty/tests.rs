@@ -370,6 +370,14 @@ mod render_tests {
     }
 
     #[test]
+    fn graphite_dim_text_preserves_default_cyan_and_gray_detail() {
+        let g = engine(5, 1, "\x1b[2mD\x1b[36mC\x1b[90mG").grid(&th());
+        assert_eq!(g.cells[0].fg, GRgb::hex(0xC1C1C1));
+        assert_eq!(g.cells[1].fg, GRgb::hex(0x60A4AA));
+        assert_eq!(g.cells[2].fg, GRgb::hex(0x8E8E8E));
+    }
+
+    #[test]
     fn grid_osc4_overrides_index() {
         let t = th();
         let g = engine(5, 1, "\x1b]4;1;rgb:12/34/56\x07\x1b[31mR").grid(&t);

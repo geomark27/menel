@@ -27,10 +27,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
-    BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART,
-    FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, MAX_SCREEN_LINES, MetricsScope,
-    PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState,
-    Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
+    AgentState, BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1,
+    FEATURE_GIT, FEATURE_QUEUE_V1, FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg,
+    MAX_SCREEN_LINES, MetricsScope, PROTOCOL_VERSION, ProjectColor, QueueAction, SessionId,
+    SessionInfo, SessionKind, SessionSpec, SessionState, Size, WSL_LOGIN_SHELL, check_group_name,
+    check_session_name, validate_agent_report,
 };
 use menel_ipc::transport::Connection;
 
@@ -39,6 +40,7 @@ use crate::agents::Agents;
 use crate::backend::{Backend, BackendEvent, SessionHandle};
 use crate::git::jobs::{self, Job, Outcome, Queue};
 use crate::hostlog;
+use crate::queue::TaskQueue;
 use crate::state::{self, Launch, StateFile};
 use menel_agent::{AgentTemplate, SESSION_ENV};
 
@@ -228,7 +230,8 @@ struct Io {
 
 /// Spawn in progress.
 struct Boot {
-    requester: ClientId,
+    /// `None` for a queued launch: nobody is waiting for a reply.
+    requester: Option<ClientId>,
     /// The session ended before the spawn worker reported back; applied at `SpawnDone`.
     early_end: Option<End>,
     /// The finished session this one restarts; it is replaced once the spawn succeeds.
@@ -351,6 +354,9 @@ pub(crate) struct Core {
     next_session: u64,
     next_git_job: u64,
     sessions: BTreeMap<SessionId, Session>,
+    /// Keyed by parent. A queue lives only while its parent runs, so it is bounded by the
+    /// running sessions. Never persisted.
+    queues: BTreeMap<SessionId, TaskQueue>,
     clients: HashMap<ClientId, Client>,
     agents: Agents,
     dirty: bool,
@@ -431,6 +437,7 @@ impl Core {
             next_session: parts.state.next_session_id,
             next_git_job: 0,
             sessions,
+            queues: BTreeMap::new(),
             clients: HashMap::new(),
             agents: Agents::with_templates(
                 parts.agent_templates,
@@ -601,6 +608,8 @@ impl Core {
                             FEATURE_RESTART.into(),
                             FEATURE_SCREEN.into(),
                             FEATURE_WORKTREE_ADD.into(),
+                            FEATURE_AGENT_REPORT_V1.into(),
+                            FEATURE_QUEUE_V1.into(),
                         ],
                     },
                 );
@@ -690,7 +699,145 @@ impl Core {
                 base,
                 reuse,
             }),
+            ClientMsg::AgentReport {
+                session,
+                kind,
+                state,
+                message,
+            } => self.agent_report(id, session, &kind, state, message.as_deref()),
+            ClientMsg::Queue { parent, action } => self.queue_request(id, parent, action),
         }
+    }
+
+    // ----- task queues ------------------------------------------------------------------
+
+    fn queue_request(&mut self, client: ClientId, parent: SessionId, action: QueueAction) {
+        if !self.sessions.contains_key(&parent) {
+            return self.unknown_session(client, parent);
+        }
+        let bad = |message: &str| err(ErrorCode::BadRequest, message);
+        match action {
+            QueueAction::Start { jobs, tracks } => {
+                if self.shutdown_deadline.is_some() {
+                    return self.deliver(client, err(ErrorCode::Internal, "host is shutting down"));
+                }
+                if !self.queue_parent_runs(parent) {
+                    return self.deliver(client, bad("the parent session is not running"));
+                }
+                if self.queues.contains_key(&parent) {
+                    return self.deliver(client, bad("this session already has a queue"));
+                }
+                match TaskQueue::new(parent, jobs, tracks) {
+                    Ok(q) => self.queues.insert(parent, q),
+                    Err(e) => return self.deliver(client, bad(&e)),
+                };
+                self.queue_pump(parent);
+            }
+            QueueAction::Status => {}
+            QueueAction::Pause | QueueAction::Resume => {
+                let Some(q) = self.queues.get_mut(&parent) else {
+                    return self.deliver(client, bad("this session has no queue"));
+                };
+                if matches!(action, QueueAction::Pause) {
+                    q.pause();
+                } else {
+                    q.resume();
+                    self.queue_pump(parent);
+                }
+            }
+            QueueAction::Clear => {
+                if self.queues.get(&parent).is_some_and(TaskQueue::has_active) {
+                    return self.deliver(client, bad("the queue still has active sessions"));
+                }
+                self.queues.remove(&parent);
+            }
+        }
+        let status = match self.queues.get(&parent) {
+            Some(q) => q.status(parent),
+            None => HostMsg::QueueStatus {
+                parent,
+                jobs: 0,
+                paused: false,
+                tracks: Vec::new(),
+            },
+        };
+        self.deliver(client, status);
+    }
+
+    fn queue_parent_runs(&self, parent: SessionId) -> bool {
+        self.sessions
+            .get(&parent)
+            .is_some_and(|s| s.info.state == SessionState::Running && !s.kill_requested)
+    }
+
+    /// Fills the free job slots of `parent`'s queue.
+    fn queue_pump(&mut self, parent: SessionId) {
+        while self.shutdown_deadline.is_none() && self.queue_parent_runs(parent) {
+            let Some((index, mut spec)) = self
+                .queues
+                .get_mut(&parent)
+                .and_then(TaskQueue::next_launch)
+            else {
+                return;
+            };
+            spec.group = self
+                .sessions
+                .get(&parent)
+                .and_then(|s| s.info.group.clone());
+            let launched = self.spawn_session(None, spec, None);
+            let Some(q) = self.queues.get_mut(&parent) else {
+                return;
+            };
+            match launched {
+                Ok(session) => q.launched(index, session),
+                Err(e) => {
+                    hlog!("queue of session {}: cannot launch: {e:?}", parent.0);
+                    q.launch_failed(index);
+                }
+            }
+        }
+    }
+
+    /// Records the end of a queued session and launches what it made room for.
+    fn queue_session_ended(&mut self, session: SessionId, success: bool) {
+        let parent = self
+            .queues
+            .iter_mut()
+            .find_map(|(p, q)| q.ended(session, success).then_some(*p));
+        if let Some(p) = parent {
+            self.queue_pump(p);
+        }
+    }
+
+    fn agent_report(
+        &mut self,
+        client: ClientId,
+        id: SessionId,
+        kind: &str,
+        state: AgentState,
+        message: Option<&str>,
+    ) {
+        let Some(s) = self.sessions.get(&id) else {
+            return self.unknown_session(client, id);
+        };
+        if s.info.state != SessionState::Running {
+            return self.deliver(client, err(ErrorCode::BadRequest, "session is not running"));
+        }
+        if let Err(e) = validate_agent_report(kind, state, message) {
+            return self.deliver(client, err(ErrorCode::BadRequest, e));
+        }
+        if self.agents.reported_kind(id).is_some_and(|k| k != kind) {
+            return self.deliver(
+                client,
+                err(
+                    ErrorCode::BadRequest,
+                    "the session already reports another agent kind",
+                ),
+            );
+        }
+        let out = self.agents.on_report(id, kind, state, message, now_ms());
+        self.broadcast_agent_msgs(out);
+        self.deliver(client, HostMsg::AgentReportAccepted { session: id });
     }
 
     /// Brings one client up to date: the session list, the agents currently detected and one
@@ -904,7 +1051,9 @@ impl Core {
     // ----- requests ---------------------------------------------------------------------
 
     fn spawn(&mut self, client: ClientId, spec: SessionSpec) {
-        self.spawn_session(client, spec, None);
+        if let Err((code, message)) = self.spawn_session(Some(client), spec, None) {
+            self.deliver(client, err(code, message));
+        }
     }
 
     /// Starts finished session `old` again as a new session; see `ClientMsg::Restart`.
@@ -968,62 +1117,64 @@ impl Core {
             session_label(&s.info),
             self.client_name(client)
         );
-        self.spawn_session(client, spec, Some(old));
+        if let Err((code, message)) = self.spawn_session(Some(client), spec, Some(old)) {
+            self.deliver(client, err(code, message));
+        }
     }
 
+    /// Starts a session on a worker thread. `Err` is the reply for whoever asked; later failures
+    /// are reported by [`Core::on_spawn_done`].
     fn spawn_session(
         &mut self,
-        client: ClientId,
+        requester: Option<ClientId>,
         mut spec: SessionSpec,
         replaces: Option<SessionId>,
-    ) {
+    ) -> Result<SessionId, (ErrorCode, String)> {
+        fn failure(code: ErrorCode, message: impl Into<String>) -> (ErrorCode, String) {
+            (code, message.into())
+        }
+
         if self.shutdown_deadline.is_some() {
-            return self.deliver(client, err(ErrorCode::Internal, "host is shutting down"));
+            return Err(failure(ErrorCode::Internal, "host is shutting down"));
         }
         if spec.size.cols == 0 || spec.size.rows == 0 {
-            return self.deliver(
-                client,
-                err(ErrorCode::BadRequest, "terminal size must be non-zero"),
-            );
+            return Err(failure(
+                ErrorCode::BadRequest,
+                "terminal size must be non-zero",
+            ));
         }
         let backend = match &spec.kind {
             SessionKind::Native => self.native.clone(),
             SessionKind::Wsl { .. } => match &self.guest {
                 Some(g) => g.clone(),
                 None => {
-                    return self.deliver(
-                        client,
-                        err(
-                            ErrorCode::SpawnFailed,
-                            "no WSL backend is configured on this host",
-                        ),
-                    );
+                    return Err(failure(
+                        ErrorCode::SpawnFailed,
+                        "no WSL backend is configured on this host",
+                    ));
                 }
             },
         };
         if let Some(g) = &spec.group {
             match check_group_name(g) {
                 Ok(g) => spec.group = Some(g),
-                Err(e) => return self.deliver(client, err(ErrorCode::BadRequest, e)),
+                Err(e) => return Err(failure(ErrorCode::BadRequest, e)),
             }
         }
         if let Some(p) = spec.parent {
             let Some(parent) = self.sessions.get(&p) else {
-                return self.deliver(
-                    client,
-                    err(ErrorCode::UnknownSession, format!("no session {}", p.0)),
-                );
+                return Err(failure(
+                    ErrorCode::UnknownSession,
+                    format!("no session {}", p.0),
+                ));
             };
             match &spec.group {
                 None => spec.group = parent.info.group.clone(),
                 Some(g) if parent.info.group.as_ref() != Some(g) => {
-                    return self.deliver(
-                        client,
-                        err(
-                            ErrorCode::BadRequest,
-                            "a child session belongs to its parent's project",
-                        ),
-                    );
+                    return Err(failure(
+                        ErrorCode::BadRequest,
+                        "a child session belongs to its parent's project",
+                    ));
                 }
                 Some(_) => {}
             }
@@ -1070,7 +1221,7 @@ impl Core {
                 attached: BTreeSet::new(),
                 kill_requested: false,
                 boot: Some(Boot {
-                    requester: client,
+                    requester,
                     early_end: None,
                     replaces,
                 }),
@@ -1100,13 +1251,24 @@ impl Core {
             });
         if let Err(e) = worker {
             self.sessions.remove(&id);
-            self.deliver(
-                client,
-                err(
-                    ErrorCode::SpawnFailed,
-                    format!("cannot start spawn worker: {e}"),
-                ),
-            );
+            return Err(failure(
+                ErrorCode::SpawnFailed,
+                format!("cannot start spawn worker: {e}"),
+            ));
+        }
+        Ok(id)
+    }
+
+    /// The spawn of `id` failed after its worker started.
+    fn spawn_failed(&mut self, id: SessionId, requester: Option<ClientId>, e: &io::Error) {
+        self.sessions.remove(&id);
+        for q in self.queues.values_mut() {
+            if q.spawn_failed(id) {
+                break;
+            }
+        }
+        if let Some(client) = requester {
+            self.deliver(client, err(ErrorCode::SpawnFailed, e.to_string()));
         }
     }
 
@@ -1120,9 +1282,8 @@ impl Core {
         match result {
             Err(e) => {
                 hlog!("{} failed to start: {e}", session_label(&s.info));
-                self.sessions.remove(&id);
                 self.dirty = true;
-                self.deliver(boot.requester, err(ErrorCode::SpawnFailed, e.to_string()));
+                self.spawn_failed(id, boot.requester, &e);
             }
             Ok(handle) => {
                 let handle: Arc<dyn SessionHandle> = Arc::from(handle);
@@ -1140,9 +1301,7 @@ impl Core {
                     });
                 if let Err(e) = spawned {
                     kill_in_background(handle);
-                    self.sessions.remove(&id);
-                    return self
-                        .deliver(boot.requester, err(ErrorCode::SpawnFailed, e.to_string()));
+                    return self.spawn_failed(id, boot.requester, &e);
                 }
                 s.info.pid = handle.pid();
                 s.info.state = SessionState::Running;
@@ -1156,6 +1315,9 @@ impl Core {
                 }
                 s.io = Some(Io { tx, handle });
                 let info = s.info.clone();
+                for q in self.queues.values_mut() {
+                    q.running(id);
+                }
                 self.broadcast(HostMsg::SessionCreated(info));
                 if let Some(old) = boot.replaces {
                     self.replace(old, id);
@@ -1313,6 +1475,7 @@ impl Core {
             return;
         }
         self.shutdown_deadline = Some(Instant::now() + SHUTDOWN_GRACE);
+        self.queues.clear();
         for s in self.sessions.values_mut().filter(|s| s.is_active()) {
             s.kill_requested = true;
             if let Some(io) = &s.io {
@@ -1479,6 +1642,8 @@ impl Core {
         self.broadcast_agent_msgs(out);
         // Requests still queued cannot run any more: answer them.
         self.git_pump(id);
+        self.queues.remove(&id);
+        self.queue_session_ended(id, state == SessionState::Exited(Some(0)));
     }
 
     // ----- git (ADR-0014) ---------------------------------------------------------------

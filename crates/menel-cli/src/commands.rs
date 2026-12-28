@@ -36,6 +36,8 @@ Usage: menel-cli [--host NAME] <command> [args]
 
 Commands:
   ls [--json]                      list sessions with agents, CPU% and RSS
+  insights [--project NAME] [--costs FILE] [--json]
+                                   resources and costs per session
   spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] [--env K=V]... [--json] -- PROGRAM [ARGS...]
                                    start a session, print its id
   attach ID                        interactive attach (detach: Ctrl+] then d)
@@ -49,6 +51,8 @@ Commands:
   git ID [--json]                  show the Git state of a session's folder
   worktree add ID --branch B [--base REF] [--reuse] [--json]
                                    add a worktree in a session's repository, print its path
+  worktree review PARENT_PATH TRACK_PATH... [--json]
+                                   review local worktrees in integration order
   shutdown                         ask the host to exit
   start-host [--json]              start the host in the background if it is not running
   agents [--json]                  list detected agents
@@ -59,14 +63,21 @@ Commands:
   attention [--json]               list open attention items
   ack ID                           acknowledge an attention item
   notify [--session ID] TEXT       raise a notification (default session: MENEL_SESSION_ID)
+  report [--session ID] [--file PATH] [--json]
+                                   report an agent's state from a JSON document
   watch [--seconds S] [--json] [--metrics]
                                    live event feed
   wait ID... [--until STATES] [--any] [--timeout SECS] [--json]
                                    block until sessions reach a state
-  up [PATH|NAME] [--json]          start the sessions declared in menel.toml (and the host)
+  up [PATH|NAME] [--max-active N] [--dry-run] [--json]
+                                   start the sessions declared in menel.toml (and the host)
   down [PATH|NAME] [--forget] [--json]
                                    stop the sessions of a workspace
   status [PATH|NAME] [--json]      declared vs running sessions of a workspace
+  queue start PATH --parent ID --jobs N [--dry-run] [--json]
+                                   run a menel.toml's sessions as a queue, N at a time
+  queue status|pause|resume|clear --parent ID [--json]
+                                   inspect or control a session's queue
   update [--check] [--yes] [--json]
                                    check for a new MENEL release and install it
   setup path add|remove DIR | setup guest [FILE] [--distro NAME]
@@ -84,6 +95,9 @@ fn command_help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "ls" => {
             "Usage: menel-cli ls [--json]\n\nLists sessions: id, name, kind (native | wsl:<distro>), state, size, pid, agents and\nthe last CPU% and RSS (CPU% needs two metrics samples, waited for up to 1.5 s).\n--json prints one JSON array.\n"
+        }
+        "insights" => {
+            "Usage: menel-cli insights [--project NAME] [--costs FILE] [--json]\n\nLists sessions with id, name, project, agents, CPU%, RSS (sampled as in `ls`), created_ms\nand cost with its source. --project NAME lists only the sessions of that project.\n\n--costs FILE is a local JSON array of\n{\"session_id\":N,\"created_ms\":N,\"source\":\"reported\"|\"estimated\",\"usd_micros\":N}\nwith non-negative integers. created_ms is the one this command prints. Exit 1 on an invalid\nrow, a repeated session_id, or a created_ms that differs from the session's (stale). Rows\nfor sessions the host does not list are ignored. A session without a row has an unknown\ncost, never zero. Totals cover the listed sessions, keep reported and estimated apart and\nare unknown when no session has that source; the number without a cost is shown too.\n--json prints {\"sessions\":[...],\"totals\":{\"reported_usd_micros\",\"estimated_usd_micros\",\n\"missing\"}}.\n"
         }
         "spawn" => {
             "Usage: menel-cli spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] [--env K=V]... [--json] -- PROGRAM [ARGS...]\n\nStarts a session and prints only its id. Default size 120x32, or the current terminal size\nwhen stdout is a terminal. Exit 1 with the host's message when the spawn fails.\n--env K=V adds an environment variable and may be repeated. --json prints the created session\nas one JSON object instead of the id.\n--group G puts the session in project G.\n--parent ID opens the session as a sub-agent tab of ID: same project, and by default the same\nkind and folder (the folder only when the kind is the same). Agents use `--parent \"$MENEL_SESSION_ID\"`; from WSL call\n`menel-cli.exe` and pass the variable explicitly.\n"
@@ -116,7 +130,7 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
             "Usage: menel-cli git ID [--json]\n\nPrints the Git state of the folder of session ID, as the host sees it: branch (or\n`detached at <head>`), head, upstream, ahead, behind, changed, root and whether the worktree\nis linked or the main one. A debugging aid; switching branches is done in the MENEL window.\nExit 1 when the folder is not in a repository, the session has not reported its folder yet,\nor the host is too old for Git (--json prints `null` for the first two and exits 0).\n"
         }
         "worktree" => {
-            "Usage: menel-cli worktree add ID --branch B [--base REF] [--reuse] [--json]\n\nAdds a Git worktree for branch B in the repository of session ID, in\n`<repo>.worktrees/<branch>` next to it, and prints its path. A branch that does not exist is\ncreated from --base. One that exists is refused unless --reuse is given: then its worktree\nis returned, or added if it has none, and --base is ignored. Nothing is overwritten or\ndeleted. --json prints {\"session\",\"branch\",\"base\",\"path\"}.\n"
+            "Usage: menel-cli worktree add ID --branch B [--base REF] [--reuse] [--json]\n       menel-cli worktree review PARENT_PATH TRACK_PATH... [--json]\n\nReview compares local paths in the same repository in the given order. Run it where Git\ncan access the paths. Overlapping files need review. Unresolved conflicts block integration.\nNo merge or publication is performed.\n\nAdds a Git worktree for branch B in the repository of session ID, in\n`<repo>.worktrees/<branch>` next to it, and prints its path. A branch that does not exist is\ncreated from --base. One that exists is refused unless --reuse is given: then its worktree\nis returned, or added if it has none, and --base is ignored. Nothing is overwritten or\ndeleted. --json prints {\"session\",\"branch\",\"base\",\"path\"}.\n"
         }
         "shutdown" => {
             "Usage: menel-cli shutdown\n\nAsks the host to exit and waits until it closes the connection.\n"
@@ -134,6 +148,9 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
         "notify" => {
             "Usage: menel-cli notify [--session ID] TEXT\n\nRaises a user-visible notification (for agent hooks). Without --session the session is\nMENEL_SESSION_ID when set (the host sets it in every session), else none.\n"
         }
+        "report" => {
+            "Usage: menel-cli report [--session ID] [--file PATH] [--json]\n\nReports an agent's state for a session (for agent hooks). Reads one JSON document of at most\n4096 bytes from --file PATH, else from stdin:\n  {\"version\":1,\"agent\":\"claude\",\"state\":\"waiting\",\"message\":\"Approve?\"}\nagent: 1 to 64 ASCII letters, digits, `.`, `_` or `-`. state: starting, working, waiting,\nidle, done or failed. message is optional, only with waiting: up to 512 bytes, not blank, no\ncontrol characters. Other or repeated fields are rejected. The session is --session ID, else\nMENEL_SESSION_ID. Waits up to 5 s for the host's receipt; --json prints\n{\"session\":N,\"accepted\":true}. Exit 1 on an invalid document, a host error or a host too old\nfor reports.\n"
+        }
         "watch" => {
             "Usage: menel-cli watch [--seconds S] [--json] [--metrics]\n\nPrints one line per event until S seconds pass (default: until the host closes).\n--json prints NDJSON; --metrics also prints Metrics samples.\n"
         }
@@ -141,13 +158,16 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
             "Usage: menel-cli wait ID... [--until STATES] [--any] [--timeout SECS] [--json]\n\nBlocks until every session has reached one of STATES (with --any: the first one). A state\ncounts once reached, even if the session changes afterwards. STATES is a comma-separated\nlist of working, waiting, idle, done, failed and exited (default: waiting,idle,done,failed).\nThe state is the one of the session's agent (a running session without one is working); an\nended process is done with exit code 0 and failed otherwise, and also matches exited.\nA restarted session is followed to its new id. --timeout SECS gives up after SECS seconds.\nPrints `ID NAME STATE [exit=N]` per session, also on timeout; --json prints an array of\n{\"id\",\"name\",\"state\",\"exit_code\",\"reached\"}.\nExit 0 condition met, 1 error, 2 usage, 3 host not running, 4 timeout, 5 a session is gone\n(unknown, removed or lost).\n"
         }
         "up" => {
-            "Usage: menel-cli up [PATH|NAME] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .) or NAME\n(a workspace in <config>/workspaces/). Starts the host if it is not running and spawns every\ndeclared session that is not already running, parents first (a child opens as a sub-agent tab\nof its parent); the sessions join the project `<workspace>`. Prints SESSION ACTION ID with\nACTION started, running, failed: <message> or skipped: parent failed, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed or was skipped, 2 for a usage or menel.toml error.\n"
+            "Usage: menel-cli up [PATH|NAME] [--max-active N] [--dry-run] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .) or NAME\n(a workspace in <config>/workspaces/). Starts the host if it is not running and spawns every\ndeclared session that is not already running, parents first (a child opens as a sub-agent tab\nof its parent); the sessions join the project `<workspace>`. Prints SESSION ACTION ID with\nACTION started, running, failed: <message> or skipped: parent failed, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed or was skipped, 2 for a usage or menel.toml error.\n\n--max-active N launches in batches: a session is started only while the declared sessions of\nthis menel.toml that are active (already running or just started, parents included) number\nfewer than N. The rest, with their children, get ACTION deferred, which is not a failure.\nNothing is relaunched automatically: run `up` again to fill free slots. N = 0 launches\nnothing and does not start the host. Also applies to --dry-run.\n\n--dry-run prints what `up` would do, parents first, without starting the host or any session:\nSESSION ACTION ID PARENT KIND PROGRAM ARGS CWD with ACTION start, running or deferred, preceded by\n`would start host` when it is not running. A running session has no PROGRAM or ARGS (the host\ndoes not report them) and shows its live CWD. Environment variables are never printed, but\narguments are printed as written. With --json: {\"dry_run\":true,\"would_start_host\":bool,\n\"sessions\":[{\"name\",\"action\",\"id\",\"parent\",\"kind\",\"program\",\"args\",\"cwd\"}]}.\n"
         }
         "down" => {
             "Usage: menel-cli down [PATH|NAME] [--forget] [--json]\n\nPATH or NAME (a workspace in <config>/workspaces/). Kills the running sessions of the\nproject `<workspace>`, children before parents (waits up to 5 s for them to end). With\n--forget also removes the finished ones of that workspace from the host. Never starts the\nhost: exit 3 when it is not running. Prints SESSION RESULT.\n"
         }
         "status" => {
             "Usage: menel-cli status [PATH|NAME] [--json]\n\nPATH or NAME (a workspace in <config>/workspaces/). Prints SESSION STATE ID AGENT for every\nsession declared in menel.toml (`not running` when\nthe host has none; children are indented with `↳`) and for the other sessions of the project `<workspace>` that are not declared\n(marked `(undeclared)`). Without a host every session is `not running` (exit 0).\n"
+        }
+        "queue" => {
+            "Usage: menel-cli queue start PATH --parent ID --jobs N [--dry-run] [--json]\n       menel-cli queue status|pause|resume|clear --parent ID [--json]\n\nstart queues the sessions of a menel.toml (PATH or NAME, as in `up`) as tracks under the\nparent session, in file order; the host runs up to N of them at a time, in the parent's\nproject. Nested sessions (`parent`) are refused. --dry-run works without a host and prints\nthe order, commands, arguments and folders, never environment variables; arguments are\nprinted as written.\n\nEvery subcommand needs a positive --parent and, except --dry-run, a running host (it is never\nstarted: exit 3). It waits up to 5 s for the host's receipt and prints the queue; --json\nprints {\"parent\",\"jobs\",\"paused\",\"tracks\":[{\"name\",\"session\",\"state\"}]} with state pending,\nbooting, running, succeeded or failed.\n"
         }
         "update" => {
             "Usage: menel-cli update [--check] [--yes] [--json]\n\nLooks for a newer MENEL release on GitHub and installs it into the folder of this\nmenel-cli. It stops the session host first only when the new release speaks another\nprotocol, which ends the running sessions; it says so and asks before doing it.\n  --check   only report whether a newer release exists\n  --yes     install without asking\n  --json    with --check: print {\"current\",\"latest\",\"restarts_host\",\"notes\"}\n"
@@ -183,7 +203,7 @@ impl Parsed {
         self.multi.get(n).map_or(&[], Vec::as_slice)
     }
 
-    fn num<T: std::str::FromStr>(&self, n: &str) -> Result<Option<T>, CliError> {
+    pub(crate) fn num<T: std::str::FromStr>(&self, n: &str) -> Result<Option<T>, CliError> {
         self.opt(n)
             .map(|v| {
                 v.parse::<T>()
@@ -344,6 +364,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
     }
     match name {
         "ls" => cmd_ls(&host, rest, io),
+        "insights" => crate::insights::cmd_insights(&host, rest, io),
         "spawn" => cmd_spawn(&host, rest, io),
         "attach" => {
             let p = parse(name, rest, &[], &[])?;
@@ -391,6 +412,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             _ => cmd_agents(&host, rest, io),
         },
         "attention" => cmd_attention(&host, rest, io),
+        "report" => crate::report::cmd_report(&host, rest, io),
         "ack" => {
             let p = parse(name, rest, &[], &[])?;
             p.exact(name, 1)?;
@@ -421,6 +443,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
         "up" => crate::workspace::cmd_up(&host, rest, io),
         "down" => crate::workspace::cmd_down(&host, rest, io),
         "status" => crate::workspace::cmd_status(&host, rest, io),
+        "queue" => crate::queue::cmd_queue(&host, rest, io),
         "update" => crate::update::cmd_update(&host, rest, io),
         "setup" => crate::setup::cmd_setup(rest, io),
         _ => unreachable!("command_help covers every command"),
@@ -496,82 +519,126 @@ impl MetricsTable {
     }
 }
 
+// ----- session sampling ------------------------------------------------------------------
+
+/// Sessions sorted by id, with their agents and metrics samples.
+pub(crate) struct Snapshot {
+    pub(crate) sessions: Vec<SessionInfo>,
+    agents: AgentTable,
+    metrics: MetricsTable,
+}
+
+impl Snapshot {
+    /// Waits up to 1.5 s for the two samples per active session that CPU% needs.
+    pub(crate) fn take(host: &str) -> Result<Snapshot, CliError> {
+        let mut c = Client::connect(host, "menel-cli")?;
+        let (mut sessions, side) = c.list()?;
+        sessions.sort_by_key(|s| s.id);
+        let mut agents = AgentTable::default();
+        let mut metrics = MetricsTable::default();
+        for (at, m) in &side {
+            agents.apply(m);
+            metrics.apply(*at, m);
+        }
+        let active: Vec<SessionId> = sessions
+            .iter()
+            .filter(|s| is_active(&s.state))
+            .map(|s| s.id)
+            .collect();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1500);
+        loop {
+            let metrics_done = active.iter().all(|id| metrics.cpu(*id).is_some());
+            let agents_done = agents.seen_snapshot || start.elapsed() >= Duration::from_millis(150);
+            if metrics_done && agents_done {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match c.recv(left) {
+                Recv::Msg((at, m)) => {
+                    agents.apply(&m);
+                    metrics.apply(at, &m);
+                }
+                Recv::Timeout | Recv::Closed => break,
+            }
+        }
+        Ok(Snapshot {
+            sessions,
+            agents,
+            metrics,
+        })
+    }
+
+    fn agents_of(&self, id: SessionId) -> impl Iterator<Item = &AgentInfo> {
+        self.agents.agents.values().filter(move |a| a.session == id)
+    }
+
+    /// `kind:state` of every agent of a session, `-` when it has none.
+    pub(crate) fn agents_cell(&self, id: SessionId) -> String {
+        let cells: Vec<String> = self
+            .agents_of(id)
+            .map(|a| format!("{}:{}", a.kind.0, format::agent_state_str(a.state)))
+            .collect();
+        if cells.is_empty() {
+            "-".into()
+        } else {
+            cells.join(",")
+        }
+    }
+
+    pub(crate) fn agents_json(&self, id: SessionId) -> Value {
+        self.agents_of(id)
+            .map(|a| {
+                json!({
+                    "id": a.id.0,
+                    "kind": a.kind.0,
+                    "state": format::agent_state_str(a.state),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn cpu(&self, id: SessionId) -> Option<f64> {
+        self.metrics.cpu(id)
+    }
+
+    /// CPU% with one decimal, for JSON.
+    pub(crate) fn cpu_rounded(&self, id: SessionId) -> Option<f64> {
+        self.cpu(id).map(|x| (x * 10.0).round() / 10.0)
+    }
+
+    pub(crate) fn rss(&self, id: SessionId) -> Option<u64> {
+        self.metrics.rss(id)
+    }
+}
+
 // ----- ls --------------------------------------------------------------------------------
 
 fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     let p = parse("ls", args, &["json"], &[])?;
     p.exact("ls", 0)?;
-    let mut c = Client::connect(host, "menel-cli")?;
-    let (mut sessions, side) = c.list()?;
-    sessions.sort_by_key(|s| s.id);
-    let mut agents = AgentTable::default();
-    let mut metrics = MetricsTable::default();
-    for (at, m) in &side {
-        agents.apply(m);
-        metrics.apply(*at, m);
-    }
-    let active: Vec<SessionId> = sessions
-        .iter()
-        .filter(|s| is_active(&s.state))
-        .map(|s| s.id)
-        .collect();
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(1500);
-    loop {
-        let metrics_done = active.iter().all(|id| metrics.cpu(*id).is_some());
-        let agents_done = agents.seen_snapshot || start.elapsed() >= Duration::from_millis(150);
-        if metrics_done && agents_done {
-            break;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match c.recv(left) {
-            Recv::Msg((at, m)) => {
-                agents.apply(&m);
-                metrics.apply(at, &m);
-            }
-            Recv::Timeout | Recv::Closed => break,
-        }
-    }
-    let agents_of = |id: SessionId| -> Vec<&AgentInfo> {
-        agents.agents.values().filter(|a| a.session == id).collect()
-    };
+    let snap = Snapshot::take(host)?;
     if p.flag("json") {
-        let arr: Vec<Value> = sessions
+        let arr: Vec<Value> = snap
+            .sessions
             .iter()
             .map(|s| {
                 let mut v = format::session_json(s);
-                v["agents"] = agents_of(s.id)
-                    .iter()
-                    .map(|a| {
-                        json!({
-                            "id": a.id.0,
-                            "kind": a.kind.0,
-                            "state": format::agent_state_str(a.state),
-                        })
-                    })
-                    .collect();
-                v["cpu_percent"] = json!(metrics.cpu(s.id).map(|x| (x * 10.0).round() / 10.0));
-                v["rss_bytes"] = json!(metrics.rss(s.id));
+                v["agents"] = snap.agents_json(s.id);
+                v["cpu_percent"] = json!(snap.cpu_rounded(s.id));
+                v["rss_bytes"] = json!(snap.rss(s.id));
                 v
             })
             .collect();
         return put(io.out, &format!("{}\n", Value::Array(arr)));
     }
-    let rows: Vec<Vec<String>> = sessions
+    let rows: Vec<Vec<String>> = snap
+        .sessions
         .iter()
         .map(|s| {
-            let ag = agents_of(s.id);
-            let ag = if ag.is_empty() {
-                "-".to_string()
-            } else {
-                ag.iter()
-                    .map(|a| format!("{}:{}", a.kind.0, format::agent_state_str(a.state)))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            };
             vec![
                 s.id.0.to_string(),
                 s.group.clone().unwrap_or_else(|| "-".into()),
@@ -581,9 +648,9 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
                 state_str(&s.state),
                 format!("{}x{}", s.size.cols, s.size.rows),
                 s.pid.map_or("-".into(), |p| p.to_string()),
-                ag,
-                metrics.cpu(s.id).map_or("-".into(), |x| format!("{x:.1}")),
-                metrics.rss(s.id).map_or("-".into(), format::bytes_str),
+                snap.agents_cell(s.id),
+                snap.cpu(s.id).map_or("-".into(), |x| format!("{x:.1}")),
+                snap.rss(s.id).map_or("-".into(), format::bytes_str),
                 s.cwd.clone().unwrap_or_else(|| "-".into()),
             ]
         })

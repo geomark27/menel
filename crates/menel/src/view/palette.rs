@@ -6,6 +6,7 @@ use super::canvas::{Canvas, rect};
 use super::theme::{CYAN, ELEVATED, NEBULA, SCRIM, SILVER, radius, size, space, text};
 use super::ui;
 use super::vm::{Hit, PaletteView};
+use crate::palette::MISSION_PROMPT;
 
 const MAX_ROWS: usize = 12;
 
@@ -55,7 +56,11 @@ pub(super) fn draw(c: &mut Canvas<'_>, p: &PaletteView, width: f32, height: f32)
             c.text(
                 x + pad,
                 y + input_h + row_h / 2.0,
-                "No matching command",
+                if p.prompt == MISSION_PROMPT {
+                    "No matching session"
+                } else {
+                    "No matching command"
+                },
                 text::META,
                 Some(inner),
             );
@@ -84,6 +89,12 @@ pub(super) fn draw(c: &mut Canvas<'_>, p: &PaletteView, width: f32, height: f32)
         ui::list_row(c, row, selected == Some(i));
         let hint_left = if item.hint.is_empty() {
             x + box_w - pad
+        } else if p.prompt == MISSION_PROMPT {
+            let style = text::DATA.color(SILVER);
+            let width = c.width(&item.hint, style).min(inner * 0.65);
+            let left = x + box_w - pad - width;
+            c.text(left, rcy, &item.hint, style, Some(width));
+            left
         } else {
             c.text_right(x + box_w - pad, rcy, &item.hint, text::DATA.color(SILVER))
         };

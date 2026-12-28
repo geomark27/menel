@@ -48,6 +48,7 @@ enum SceneKind {
     /// The grid with the list of shells open under the `+` of the sidebar.
     ShellMenu,
     FocusPalette,
+    MissionControl,
     Switcher,
     SwitcherError,
     Folder,
@@ -146,6 +147,7 @@ const SCENES: &[(&str, SceneKind)] = &[
     ("window-grid", SceneKind::Grid),
     ("window-shell-menu", SceneKind::ShellMenu),
     ("window-focus-palette", SceneKind::FocusPalette),
+    ("mission-control", SceneKind::MissionControl),
     ("window-switcher", SceneKind::Switcher),
     ("window-switcher-error", SceneKind::SwitcherError),
     ("window-folder", SceneKind::Folder),
@@ -246,6 +248,28 @@ fn render_all(dir: &Path) -> Result<(), String> {
                 SceneKind::ShellMenu => {
                     let mut vm = grid_scene(&cfg, w, h, &theme);
                     vm.shell_menu = Some(shell_menu());
+                    Some(vm)
+                }
+                SceneKind::MissionControl => {
+                    let mut vm = focus_palette_scene(&cfg, w, h, &theme);
+                    vm.banner = None;
+                    let mut rows: Vec<_> = vm.sessions.iter().collect();
+                    rows.sort_by_key(|s| match s.dot {
+                        Dot::Waiting => 0,
+                        Dot::Failed => 1,
+                        _ => 2,
+                    });
+                    let sessions = rows
+                        .into_iter()
+                        .map(|s| state::MissionSession {
+                            id: s.id,
+                            project: s.group.clone(),
+                            name: s.name.clone(),
+                            agent: s.agent.clone(),
+                            status: s.status.clone(),
+                        })
+                        .collect();
+                    vm.palette = Some(Palette::mission(sessions).view());
                     Some(vm)
                 }
                 SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),

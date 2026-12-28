@@ -134,6 +134,125 @@ becomes `/home/x`).
 MENEL remembers the files it opened (`--workspace` included) in `ui-state.toml`, up to 20, and
 forgets those that are gone.
 
+### Preview and launch a workspace in batches
+
+For a saved workspace with one parent and two children, preview the commands and start
+the parent and first child. Later, open the remaining slot with another explicit launch.
+
+```sh
+menel-cli up . --dry-run --max-active 2
+menel-cli up . --max-active 2
+menel-cli up . --max-active 3
+```
+
+Use `menel-cli.exe` for the Windows host. Add `--json` for structured output. The preview
+leaves the host and sessions untouched. It includes command arguments, which may contain
+sensitive values, and omits environment variables.
+
+The limit counts active declared sessions in this plan, including parents. A row marked
+`deferred` waits for another explicit invocation. A completed command may run again on the
+next invocation. Check the preview before repeating a workspace with one-shot commands.
+`--max-active 0` skips all launches for that invocation and preserves live sessions.
+The limit applies only to this CLI call. Opening the workspace in the UI still uses the
+normal launch behaviour.
+
+### Run a queue of child sessions
+
+Use a queue when commands should start as slots become available. The host must be
+running and advertise `queue-v1`. Use the CLI for that host, for example `menel-cli.exe`
+for the Windows host. From the repository root, first check the parent ID with
+`menel-cli ls`. Replace 42 with the ID of a running session you want to keep open.
+
+```sh
+menel-cli queue start examples/queue --parent 42 --jobs 2 --dry-run
+menel-cli queue start examples/queue --parent 42 --jobs 2
+menel-cli queue status --parent 42 --json
+```
+
+The [example](../../examples/queue/menel.toml) prints the versions of Git, Rust and Cargo.
+The preview runs offline. It shows arguments and working directories, omits environment
+values and cannot verify the parent. Review the file before starting. The host receives
+the resolved plan once. Changing the file later leaves the queue unchanged.
+
+Use a flat `menel.toml` with 1–64 uniquely named sessions and no `parent` fields. Each
+track becomes a visible child of the selected parent and joins its project. Give each
+track a finite command. Interactive shells and agents keep their slots until they exit.
+Use distinct `cwd` values for worktrees you have already prepared. A queue does not
+create worktrees. Avoid launching the same commands separately via `up`.
+
+- `--jobs` accepts 1–16. Booting and running workers count towards this per-queue limit.
+  The parent occupies no slot. A successful exit starts the next pending track in file
+  order. An agent report, including `done`, cannot free a slot.
+- Focus the parent and open Ctrl+Shift+P. **Queue status**, **Pause queue** and
+  **Resume queue** name the target session. The CLI equivalents are
+  `menel-cli queue pause --parent 42` and `menel-cli queue resume --parent 42`.
+- A failed launch, nonzero exit, kill or lost worker pauses further launches. Running
+  workers continue. Resume skips failed tracks. Check status for individual outcomes.
+  The CLI exit code describes the request itself. A successful start is not a test result.
+- One queue belongs to each parent. A second start is rejected until you run
+  `menel-cli queue clear --parent 42`. Clear requires no active workers. It discards
+  pending work and queue metadata while preserving session history. Status then shows
+  zero jobs and an empty track list.
+- Closing the UI or CLI leaves the queue running. Ending the parent discards its queue
+  and stops new launches. Queue state lives in host memory and is lost on host restart.
+  Ordinary workspace launches keep their current behaviour.
+
+### Mission Control and attention
+
+Press Ctrl+Shift+P and choose **Mission Control**. Filter by project, session, agent or
+status. Waiting agents come first, followed by failed agents. Click a row or press Enter
+to reveal the session, even inside a collapsed project. Esc closes the list.
+
+Ctrl+Shift+A opens the oldest available request and acknowledges it. Repeated presses
+while that acknowledgement is pending leave the next request alone. Opening a session
+from Mission Control leaves its requests pending.
+
+## Review parallel work and resume a session
+
+For custom tools and provider hooks see [Agent reports v1](agent-reports.md).
+
+Run a review from the environment that owns the Git paths. For Linux worktrees in WSL
+use the Linux CLI and Linux paths. The review runs locally without a session host.
+
+```sh
+menel-cli worktree review . ../shop.worktrees/api ../shop.worktrees/tests --json
+```
+
+The first path is the integration checkout. Pass linked worktrees of the same repository
+in the order you want to review them. MENEL compares committed changes since the common
+base and includes staged, unstaged and untracked paths. A possible overlap means you should
+inspect the files. A ready row only describes this path comparison. Review changes and run
+tests before merging. An unmerged index stops the queue with exit code 1 and blocks later
+tracks. Resolve the conflict in Git and run the review again. MENEL never merges for you.
+
+When reopening the window, MENEL tries to restore the last focused session in its saved
+project alongside the layout. An explicit workspace takes precedence. If the session
+disappeared, MENEL can select another pane in the project. This reuses host sessions and
+does not restart lost processes. A startup notice counts outstanding attention requests.
+Press Ctrl+Shift+A to open the oldest available one.
+
+### Session resources and optional costs
+
+```sh
+menel-cli insights --project shop-api --json
+menel-cli insights --project shop-api --costs costs.json
+```
+
+Use the first report to obtain each session's `id` and `created_ms`. The optional file
+contains one cumulative amount per session, expressed in millionths of a US dollar.
+The following sample represents a reported $1.25 and an estimated $0.08.
+
+```json
+[
+  {"session_id": 7, "created_ms": 1800000000000, "source": "reported", "usd_micros": 1250000},
+  {"session_id": 8, "created_ms": 1800000001000, "source": "estimated", "usd_micros": 80000}
+]
+```
+
+The CLI reads this file only when requested. It rejects duplicate IDs and mismatched
+creation times. Reported and estimated totals are separate. Sessions without a cost remain
+unknown. MENEL does not fetch provider invoices or infer prices from terminal output.
+
 ## Settings
 
 `Ctrl+,` (or **Settings** in the palette) opens a **Settings** tab after the session tabs. It has

@@ -22,7 +22,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
-use menel_ipc::msg::{ClientMsg, FEATURE_ADOPT, HostMsg, SessionId, SessionInfo, Size};
+use menel_ipc::msg::{
+    AttentionId, ClientMsg, FEATURE_ADOPT, FEATURE_QUEUE_V1, HostMsg, QueueAction, SessionId,
+    SessionInfo, Size,
+};
 use menel_render::{Rect, Renderer};
 use menel_update::{Applied, Progress, Release, UpdateError};
 use winit::application::ApplicationHandler;
@@ -46,10 +49,11 @@ use crate::general::{GeneralForm, Outcome as GeneralOutcome, Polled};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
 use crate::keys::{self, KillConfirm, Shortcut};
 use crate::layout::{self, Axis, DropZone, Node, Side};
-use crate::layout_store;
+use crate::layout_store::{self, SavedFocus};
 use crate::links;
 use crate::open_pane;
 use crate::palette::{self, Action, KnownItem, Outcome, Palette};
+use crate::queue;
 use crate::restart::Restarts;
 use crate::selection::{self, ClickTracker};
 use crate::settings::{self, Discard, Route, Section, Settings};
@@ -513,6 +517,8 @@ struct App {
     retry_tx: Option<Sender<()>>,
     retry_pending: bool,
     adopt_enabled: bool,
+    /// The connected host has [`FEATURE_QUEUE_V1`].
+    queue_enabled: bool,
     /// The lost sessions of this connection were announced (ADR-0018).
     lost_noticed: bool,
     updater: Updater,
@@ -548,8 +554,10 @@ struct App {
     last_overhead: Option<Instant>,
     size: (u32, u32),
     failed: bool,
-    layouts_path: Option<PathBuf>,
+    layout_writer: Option<layout_store::Writer>,
     layouts_saved: (u64, Option<Instant>),
+    /// The focus `layouts.json` holds.
+    focus_saved: Option<SavedFocus>,
     layouts_save_due: Option<Instant>,
     resize_deadline: Option<Instant>,
 }
@@ -568,7 +576,11 @@ impl App {
         if let Some(path) = &layouts_path {
             state.set_saved_layouts(layout_store::load(path));
         }
+        if workspace.is_some() {
+            state.skip_focus_restore();
+        }
         let layouts_saved = (state.layouts_changed(), None);
+        let focus_saved = state.layouts_snapshot().focus;
         if !messages.is_empty() {
             state.set_banner(messages.join("; "), Instant::now());
         }
@@ -603,6 +615,7 @@ impl App {
             retry_tx: None,
             retry_pending: false,
             adopt_enabled: false,
+            queue_enabled: false,
             lost_noticed: false,
             updater: Updater::new(menel_update::CURRENT),
             closing_for_update: false,
@@ -636,8 +649,9 @@ impl App {
             last_overhead: None,
             size: (1, 1),
             failed: false,
-            layouts_path,
+            layout_writer: layouts_path.map(layout_store::Writer::start),
             layouts_saved,
+            focus_saved,
             layouts_save_due: None,
             resize_deadline: None,
         }
@@ -754,6 +768,7 @@ impl App {
         let mut out = Vec::new();
         let mut closed = false;
         let mut got_list = false;
+        let mut queue_status = None;
         if let Some(c) = &self.client {
             while let Some(r) = c.try_recv() {
                 match r {
@@ -762,6 +777,16 @@ impl App {
                             out.extend(self.pending.ready(info).into_iter().map(ClientMsg::Spawn));
                         }
                         got_list |= matches!(m, HostMsg::Sessions(_));
+                        if let HostMsg::QueueStatus {
+                            parent,
+                            paused,
+                            tracks,
+                            ..
+                        } = &m
+                        {
+                            let name = self.state.sessions.get(parent).map(|s| &*s.info.name);
+                            queue_status = Some(queue::banner(*parent, name, *paused, tracks));
+                        }
                         out.extend(self.state.apply_at(m, at));
                     }
                     Recv::Closed => {
@@ -793,6 +818,11 @@ impl App {
         if got_list {
             out.extend(self.start_workspace());
         }
+        if let Some(text) = queue_status {
+            self.banner(text);
+        }
+        // After the other startup banners, so none of them hides it.
+        self.state.announce_attention(Instant::now());
         if !self.restarts.is_empty() {
             out.extend(self.restarts.update(&self.state.infos()));
         }
@@ -1022,9 +1052,7 @@ impl App {
             }
             Shortcut::OpenAttention => {
                 if let Some(id) = self.state.oldest_attention() {
-                    self.leave_settings();
-                    let msgs = self.state.open_attention(id);
-                    self.after_change(msgs);
+                    self.open_attention(id);
                 }
             }
             Shortcut::Copy => {
@@ -1058,6 +1086,13 @@ impl App {
                     self.after_change(Vec::new());
                 }
             }
+        }
+    }
+
+    fn open_attention(&mut self, id: AttentionId) {
+        if let Some(msgs) = self.state.open_attention(id) {
+            self.leave_settings();
+            self.after_change(msgs);
         }
     }
 
@@ -1155,14 +1190,20 @@ impl App {
         self.redraw();
     }
 
-    /// Writes `layouts.json` when a layout changed since the last write. Unless `force`, at most
-    /// once a second: a change inside that window is written when it ends (`layouts_save_due`).
+    /// Writes `layouts.json` when a layout or the focus changed since the last write. Unless
+    /// `force`, at most once a second: a change inside that window is written when it ends
+    /// (`layouts_save_due`).
     fn save_layouts(&mut self, force: bool) {
-        let Some(path) = self.layouts_path.as_deref() else {
+        let Some(writer) = &self.layout_writer else {
             return;
         };
         let changed = self.state.layouts_changed();
-        if changed == self.layouts_saved.0 {
+        let layouts = changed != self.layouts_saved.0;
+        let focus = self
+            .state
+            .focus_memory()
+            .filter(|f| self.focus_saved.as_ref() != Some(f));
+        if !layouts && focus.is_none() {
             self.layouts_save_due = None;
             return;
         }
@@ -1171,10 +1212,20 @@ impl App {
             self.layouts_save_due = Some(next);
             return;
         }
-        self.layouts_save_due = None;
-        self.layouts_saved = (changed, Some(Instant::now()));
-        if let Err(e) = layout_store::save(path, &self.state.layouts_snapshot()) {
-            eprintln!("menel: cannot save {}: {e}", path.display());
+        let (update, saved) = match focus {
+            Some(focus) if !layouts => (layout_store::Update::Focus(focus.clone()), Some(focus)),
+            _ => {
+                let file = self.state.layouts_snapshot();
+                let saved = file.focus.clone();
+                (layout_store::Update::Layout(file), saved)
+            }
+        };
+        if writer.submit(update, force) {
+            self.focus_saved = saved;
+            self.layouts_saved = (changed, Some(Instant::now()));
+            self.layouts_save_due = None;
+        } else {
+            self.layouts_save_due = Some(Instant::now() + LAYOUTS_SAVE_EVERY);
         }
     }
 
@@ -1274,6 +1325,10 @@ impl App {
 
     // ----- command palette -------------------------------------------------------------------
 
+    fn queue_available(&self) -> bool {
+        self.queue_enabled && matches!(self.state.host, crate::view::vm::HostStatus::Connected)
+    }
+
     fn toggle_palette(&mut self) {
         self.shell_menu = None;
         if self.palette.take().is_none() {
@@ -1295,6 +1350,12 @@ impl App {
             let lost = self.state.restart_lost().len();
             if lost > 0 {
                 entries.insert(0, palette::restart_lost_entry(lost));
+            }
+            if self.queue_available()
+                && let Some(id) = self.state.focused
+                && let Some(s) = self.state.sessions.get(&id)
+            {
+                entries.extend(queue::entries(id, &s.info.name));
             }
             self.palette = Some(Palette::new(entries));
             self.cancel_held();
@@ -1351,6 +1412,20 @@ impl App {
                     self.open_switcher(id);
                 }
             }
+            Action::MissionControl => {
+                self.state.close_search();
+                self.palette = Some(Palette::mission(self.state.mission_sessions()));
+                self.cancel_held();
+                self.last_motion = None;
+                self.update_hover();
+            }
+            Action::FocusSession(id) => {
+                if self.state.sessions.contains_key(&id) {
+                    self.leave_settings();
+                    self.state.reveal(id);
+                    self.after_change(Vec::new());
+                }
+            }
             Action::GitSwitch {
                 session,
                 branch,
@@ -1395,6 +1470,18 @@ impl App {
                 let msgs = self.state.restart_lost();
                 self.banner(restarting_banner(msgs.len()));
                 self.send(msgs);
+            }
+            Action::Queue { parent, command } => {
+                // The connection may have changed while the palette was open.
+                if !self.queue_available() {
+                    return self.banner("The host cannot control queues right now".into());
+                }
+                let action = match command {
+                    queue::Command::Status => QueueAction::Status,
+                    queue::Command::Pause => QueueAction::Pause,
+                    queue::Command::Resume => QueueAction::Resume,
+                };
+                self.send(vec![ClientMsg::Queue { parent, action }]);
             }
             Action::SaveAsNamed { name } => self.save_as_named(name),
             Action::AddToWorkspace => self.add_to_workspace(),
@@ -3085,14 +3172,10 @@ impl App {
                 self.state.toggle_sidebar();
                 self.after_change(Vec::new());
             }
-            Hit::AttentionOpen(id) => {
-                self.leave_settings();
-                let msgs = self.state.open_attention(id);
-                self.after_change(msgs);
-            }
+            Hit::AttentionOpen(id) => self.open_attention(id),
             Hit::AttentionDismiss(id) => {
                 let msg = self.state.ack(id);
-                self.send(vec![msg]);
+                self.send(msg.into_iter().collect());
             }
             Hit::OpenPalette => {
                 if self.palette.is_none() {
@@ -4094,6 +4177,12 @@ impl App {
     fn draw(&mut self) {
         let now = Instant::now();
         let mut vm = self.state.view_model(now);
+        // Refreshed only here, so a click or Enter picks from the rows on screen.
+        if let Some(p) = self.palette.as_mut()
+            && p.is_mission()
+        {
+            p.set_sessions(self.state.mission_sessions());
+        }
         vm.palette = self.palette.as_ref().map(Palette::view);
         self.check_folders();
         self.settings_view(&mut vm);
@@ -4322,6 +4411,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = client.send(ClientMsg::List);
                 self.state.set_host_features(client.features());
                 self.adopt_enabled = client.features().iter().any(|f| f == FEATURE_ADOPT);
+                self.queue_enabled = client.features().iter().any(|f| f == FEATURE_QUEUE_V1);
                 self.client = Some(client);
                 self.after_change(Vec::new());
             }
@@ -4416,6 +4506,9 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.save_layouts(true);
+        if let Some(writer) = self.layout_writer.take() {
+            writer.finish();
+        }
         self.save_zoom();
     }
 

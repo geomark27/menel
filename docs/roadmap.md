@@ -18,6 +18,58 @@ Dates are estimates for one part-time developer plus agents, and are recalculate
 | **M7 — Native Linux** | Full support on any distribution (X11, Wayland) | After MVP | Agent workflows working on Linux |
 | **M8 — macOS** | Full support on macOS | After M7 | Agent workflows working on macOS |
 
+## Multi-agent product priorities
+
+Work through these in order within the milestone gates above. Extend the existing session host,
+attention queue, workspace commands and worktree support. Use named child sessions in MENEL
+for parallel tasks so the owner can follow each runner and agent.
+
+| Priority | Area | What to verify |
+| --- | --- | --- |
+| P0 | Stability and performance | Run concurrent sessions under bursty output. Check output continuity, bounded memory, input latency and reconnection. |
+| P1 | Attention Center | Jump to the session that needs input and clear resolved requests without duplicate alerts. |
+| P1 | Mission Control | See which agents are running, blocked or finished across projects and open their sessions. |
+| P1 | Smart workspaces | Preview commands and restore a workspace without duplicating live sessions. |
+| P2 | Git worktrees and conflicts | Isolate parallel edits and flag overlapping changes before integration. |
+| P2 | Session Memory | Restore the layout, reconnect sessions and surface pending decisions. |
+| P2 | Insights and costs | Show per-session resource usage and distinguish reported costs, estimates and missing data. |
+| P3 | Open protocol and extensions | Let a third-party agent report state and attention requests through a versioned interface. |
+
+### Constellation across priorities
+
+[ADR-0026](adr/0026-native-orchestration.md) proposes native orchestration independent of
+the agent provider. Use P0 as a manual trial. Keep its exit criteria unchanged.
+
+- **P1:** Connect Attention Center, Mission Control and smart workspaces through a saved
+  parent task with visible child sessions, limited concurrency and an off switch.
+- **P2:** Add isolated worktrees, recovery, resource reporting and an ordered integration
+  queue with owner-controlled merges and one final validation.
+- **P3:** Publish the adapter contract and verify interoperability across providers.
+
+### Constellation after P3
+
+[Host queues](adr/0028-host-queue.md) run independent child sessions from an explicitly
+started flat workspace. Verify bounded concurrency, client reconnection, manual pause,
+failure handling and resumption with the [queue guide](guide/alpha.md#run-a-queue-of-child-sessions).
+Automatic worktree preparation, dependency ordering and recovery across host restarts
+remain open.
+
+### P0 integration
+
+Keep `feature/p0-stability-performance` in the primary checkout, based on `develop`.
+Use one linked worktree under `../menel.worktrees/` per track. Run focused checks in each
+worktree and keep the shared roadmap and devlog in the parent.
+
+| Track | Local branch | Evidence |
+| --- | --- | --- |
+| 01 Memory | `fix/session-stability` | Bounded prompt buffer after bursts and correct split prompts |
+| 02 Output | `test/p0-output-continuity` | Concurrent sessions preserve byte order and content under load |
+| 03 Input | `perf/p0-input-latency` | Compare input latency at idle and during background output with the same workload |
+| 04 Reconnection | `test/p0-reconnection` | Reattach to live sessions and verify state and output continuity |
+
+Once all tracks are ready, integrate them locally into the parent, run `make ci` on the
+combined changes, then ship the parent once to `develop`. Skip per-track PRs and `make ship`.
+
 ## Optional track — resource benchmarks
 
 The measurement tools from M1 compare MENEL with other terminals on equal loads: CPU, memory, I/O

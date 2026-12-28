@@ -14,7 +14,7 @@ use crate::view::vm::SearchView;
 pub const MATCH_BG: Rgb = Rgb::hex(0x5E5133);
 /// Background and foreground of the current match.
 pub const CURRENT_BG: Rgb = Rgb::hex(0xCFAE74);
-pub const CURRENT_FG: Rgb = Rgb::hex(0x292929);
+pub const CURRENT_FG: Rgb = Rgb::hex(0x1E1E1E);
 
 /// Result of a key press while the search bar is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

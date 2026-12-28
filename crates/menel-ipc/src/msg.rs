@@ -25,6 +25,14 @@ pub const FEATURE_SCREEN: &str = "screen";
 /// Host feature: it answers `ClientMsg::GitWorktreeAdd` with `HostMsg::GitDone` (ADR-0023).
 pub const FEATURE_WORKTREE_ADD: &str = "worktree-add";
 
+/// Direct receipts for explicit agent states (ADR-0027).
+pub const FEATURE_AGENT_REPORT_V1: &str = "agent-report-v1";
+
+/// A bounded queue of independent child sessions (ADR-0028).
+pub const FEATURE_QUEUE_V1: &str = "queue-v1";
+pub const MAX_QUEUE_TRACKS: usize = 64;
+pub const MAX_QUEUE_JOBS: u16 = 16;
+
 /// Most lines a `ClientMsg::ScreenText` gets back; the host clamps larger requests.
 pub const MAX_SCREEN_LINES: u32 = 2_000;
 
@@ -188,6 +196,34 @@ pub enum AgentState {
     Failed,
 }
 
+/// Shared constraints at the CLI and host boundaries. Message length is measured in UTF-8 bytes.
+pub fn validate_agent_report(
+    kind: &str,
+    state: AgentState,
+    message: Option<&str>,
+) -> Result<(), String> {
+    if !(1..=64).contains(&kind.len())
+        || !kind
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return Err(
+            "agent must be 1 to 64 ASCII letters, digits, dots, underscores or hyphens".into(),
+        );
+    }
+    if let Some(text) = message {
+        if state != AgentState::WaitingForInput {
+            return Err("only a waiting agent can supply a message".into());
+        }
+        if text.trim().is_empty() || text.len() > 512 || text.chars().any(char::is_control) {
+            return Err(
+                "message must be nonblank, at most 512 bytes and free of control characters".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// How sure the host is about an inferred agent state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Confidence {
@@ -252,6 +288,33 @@ pub struct AttentionItem {
     pub text: String,
     /// Time raised, milliseconds since the Unix epoch.
     pub ts_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueAction {
+    Start { jobs: u16, tracks: Vec<SessionSpec> },
+    Status,
+    Pause,
+    Resume,
+    Clear,
+}
+
+/// Process lifecycle only. Agent state and attention are independent of scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueState {
+    Pending,
+    Booting,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// Public queue row. Launch arguments and environment values stay private to the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueTrack {
+    pub name: String,
+    pub session: Option<SessionId>,
+    pub state: QueueState,
 }
 
 /// Message from a client to the host.
@@ -337,6 +400,16 @@ pub enum ClientMsg {
         branch: String,
         base: Option<String>,
         reuse: bool,
+    },
+    AgentReport {
+        session: SessionId,
+        kind: String,
+        state: AgentState,
+        message: Option<String>,
+    },
+    Queue {
+        parent: SessionId,
+        action: QueueAction,
     },
 }
 
@@ -438,6 +511,17 @@ pub enum HostMsg {
         cols: u16,
         rows: u16,
         lines: Vec<String>,
+    },
+    /// Only for the client that submitted the report.
+    AgentReportAccepted {
+        session: SessionId,
+    },
+    /// Reply to the requesting client only. An empty list confirms a successful clear.
+    QueueStatus {
+        parent: SessionId,
+        jobs: u16,
+        paused: bool,
+        tracks: Vec<QueueTrack>,
     },
 }
 
@@ -541,6 +625,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queue_status_round_trip() {
+        let status = HostMsg::QueueStatus {
+            parent: SessionId(4),
+            jobs: 2,
+            paused: true,
+            tracks: vec![QueueTrack {
+                name: "compile".into(),
+                session: Some(SessionId(5)),
+                state: QueueState::Running,
+            }],
+        };
+        let bytes = postcard::to_stdvec(&status).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), status);
+    }
+
+    #[test]
+    fn agent_report_contract() {
+        let waiting = AgentState::WaitingForInput;
+        let limit = "é".repeat(256);
+        assert!(validate_agent_report(&"a".repeat(64), waiting, Some(&limit)).is_ok());
+        for kind in ["", "two words", "a/b", &"a".repeat(65)] {
+            assert!(validate_agent_report(kind, waiting, None).is_err());
+        }
+        for message in [" ", "a\nb", "x\x1b[0m", &(limit + "x")] {
+            assert!(validate_agent_report("a", waiting, Some(message)).is_err());
+        }
+        assert!(validate_agent_report("a", AgentState::Done, Some("hi")).is_err());
+        let receipt = HostMsg::AgentReportAccepted {
+            session: SessionId(5),
+        };
+        let bytes = postcard::to_stdvec(&receipt).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), receipt);
+    }
+
+    #[test]
     fn contiguous_sequences() {
         assert!(is_contiguous(0, 1));
         assert!(is_contiguous(41, 42));
@@ -641,10 +760,23 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 client: "cli".into(),
             },
+            ClientMsg::Queue {
+                parent: SessionId(4),
+                action: QueueAction::Start {
+                    jobs: 1,
+                    tracks: vec![spec.clone()],
+                },
+            },
             ClientMsg::Spawn(spec),
             ClientMsg::Attach {
                 session: SessionId(1),
                 from_seq: Some(4),
+            },
+            ClientMsg::AgentReport {
+                session: SessionId(3),
+                kind: "builder".into(),
+                state: AgentState::WaitingForInput,
+                message: Some("Review changes?".into()),
             },
             ClientMsg::Notify {
                 session: None,

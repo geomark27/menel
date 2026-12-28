@@ -17,7 +17,9 @@ use menel_agent::trace::TraceRecord;
 use menel_agent::{AgentTemplate, Detector, DetectorConfig, DetectorEvent, Proc, Signal};
 use menel_core::EngineEvent;
 use menel_core::signals::{Scanner, Signal as VtSignal};
-use menel_ipc::msg::{AgentId, AgentInfo, AttentionId, AttentionItem, HostMsg, Metrics, SessionId};
+use menel_ipc::msg::{
+    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, HostMsg, Metrics, SessionId,
+};
 
 use crate::TraceConfig;
 use crate::backend::ProcObservation;
@@ -153,7 +155,9 @@ impl Agents {
                 start_time: p.start_time,
             })
             .collect();
-        if let Some(r) = &mut self.recorder {
+        if self.detector.reported_kind(session).is_none()
+            && let Some(r) = &mut self.recorder
+        {
             // The header carries the ids as they were before this call.
             r.open(
                 session,
@@ -178,7 +182,7 @@ impl Agents {
             let rec = TraceRecord::Output { bytes: bytes.len() };
             self.trace(session, now_ms, Some(rec), &ev);
         }
-        if self.detector.has_agents(session) {
+        if self.detector.has_agents(session) && self.detector.reported_kind(session).is_none() {
             // Scan only while an agent could use the result (the scanner is cheap but the host
             // sees every byte of every session).
             let signals = self.scanners.entry(session).or_default().push(bytes);
@@ -196,11 +200,14 @@ impl Agents {
             let wants = self.detector.wants_output_tail(session);
             let record_text = tracked && self.recorder.as_ref().is_some_and(Recorder::text);
             if wants || record_text {
-                let raw = self.tails.entry(session).or_default();
-                raw.extend_from_slice(bytes);
-                if raw.len() > TAIL_RAW_BYTES {
-                    raw.drain(..raw.len() - TAIL_RAW_BYTES);
-                }
+                // Trim before appending so a burst cannot inflate the session's retained capacity.
+                let raw = self
+                    .tails
+                    .entry(session)
+                    .or_insert_with(|| Vec::with_capacity(TAIL_RAW_BYTES));
+                let suffix = &bytes[bytes.len().saturating_sub(TAIL_RAW_BYTES)..];
+                raw.drain(..(raw.len() + suffix.len()).saturating_sub(TAIL_RAW_BYTES));
+                raw.extend_from_slice(suffix);
                 let text = menel_pty::text::strip_vt(&String::from_utf8_lossy(raw));
                 let skip = text.chars().count().saturating_sub(TAIL_CHARS);
                 let tail: String = text.chars().skip(skip).collect();
@@ -299,6 +306,32 @@ impl Agents {
         let ev = self.detector.on_signal(session, signal.clone(), now_ms);
         self.trace(session, now_ms, Some(TraceRecord::Signal { signal }), &ev);
         self.apply(ev)
+    }
+
+    /// An explicit state report, already validated; see [`Detector::on_report`].
+    pub fn on_report(
+        &mut self,
+        session: SessionId,
+        kind: &str,
+        state: AgentState,
+        message: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<HostMsg> {
+        // Reports are not a trace input, so a longer trace would not replay.
+        if let Some(r) = &mut self.recorder {
+            r.close(session);
+        }
+        self.scanners.remove(&session);
+        self.tails.remove(&session);
+        let ev = self
+            .detector
+            .on_report(session, kind, state, message, now_ms);
+        self.apply(ev)
+    }
+
+    /// Kind fixed by the session's first report, if it has reported.
+    pub fn reported_kind(&self, session: SessionId) -> Option<&str> {
+        self.detector.reported_kind(session)
     }
 
     /// Periodic timer (about every 500 ms): quiet and idle windows, exit grace.
@@ -414,7 +447,7 @@ impl Agents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use menel_ipc::msg::{AgentState, AttentionKind};
+    use menel_ipc::msg::AttentionKind;
 
     const S: SessionId = SessionId(1);
 
@@ -513,11 +546,115 @@ mod tests {
     }
 
     #[test]
-    fn prompt_hint_text_is_stripped_of_escapes_across_chunks() {
+    fn a_report_replaces_inferred_agents_and_inference_stops() {
+        let mut a = agents_with_claude();
+        a.on_output(S, b"\x07", 100);
+        a.tick(3000);
+        let stale = a.attention()[0].id;
+        let out = a.on_report(S, "codex", AgentState::Working, None, 3100);
+        assert!(out.contains(&HostMsg::AttentionResolved { id: stale }));
+        assert!(out.contains(&HostMsg::AgentGone { agent: AgentId(1) }));
+        assert!(a.on_proc_tree(S, &claude_tree(), 3200).is_empty());
+        assert!(a.on_output(S, b"\x07", 3300).is_empty());
+        assert!(a.tick(60_000).is_empty());
+        let agents = a.agents();
+        assert_eq!(agents.len(), 1);
+        assert_eq!((agents[0].id, agents[0].pid), (AgentId(2), 0));
+        assert_eq!(agents[0].state, AgentState::Working);
+        assert_eq!(agents[0].confidence, menel_ipc::msg::Confidence::High);
+    }
+
+    #[test]
+    fn repeated_waiting_reports_alert_once_even_after_ack() {
+        let mut a = Agents::with_templates(Vec::new(), 1, 1);
+        let waiting = AgentState::WaitingForInput;
+        a.on_report(S, "codex", waiting, Some("Proceed?"), 0);
+        assert_eq!(a.attention()[0].text, "Proceed?");
+        let id = a.attention()[0].id;
+        a.on_ack(id);
+        assert!(
+            a.on_report(S, "codex", waiting, Some("Proceed?"), 10)
+                .is_empty()
+        );
+        a.on_report(S, "codex", waiting, Some("Which file?"), 20);
+        let next = a.attention()[0].id;
+        assert_ne!(next, id);
+        let out = a.on_report(S, "codex", AgentState::Working, None, 30);
+        assert!(out.contains(&HostMsg::AttentionResolved { id: next }));
+    }
+
+    #[test]
+    fn exit_after_a_reported_outcome_alerts_again_only_on_a_contradicting_failure() {
+        for (state, code, alerts) in [
+            (AgentState::Done, Some(0), 1),
+            (AgentState::Done, None, 1),
+            (AgentState::Failed, Some(0), 1),
+            (AgentState::Failed, Some(2), 1),
+            (AgentState::Done, Some(2), 2),
+            (AgentState::Working, Some(0), 1),
+        ] {
+            let mut a = Agents::with_templates(Vec::new(), 1, 1);
+            a.on_report(S, "codex", state, None, 0);
+            let out = a.on_exit(S, code, false, 10);
+            assert!(out.contains(&HostMsg::AgentGone { agent: AgentId(1) }));
+            assert_eq!(a.attention().len(), alerts, "{state:?} {code:?}");
+            assert!(a.agents().is_empty());
+        }
+    }
+
+    fn agents_with_prompt_hint() -> Agents {
         let tpl = r#"[{"kind":"claude","match_any":[{"argv0":"claude"}],"prompt_hints":["Proceed? (y/n)"]}]"#;
         let extra = menel_agent::parse_templates(tpl).unwrap();
         let mut a = Agents::with_templates(extra, 1, 1);
         a.on_proc_tree(S, &[obs(10, 1, "sh", &["claude"])], 0);
+        a
+    }
+
+    #[test]
+    fn prompt_tail_matches_the_latest_bytes_at_chunk_boundaries() {
+        let mut a = agents_with_prompt_hint();
+        let mut stream = Vec::new();
+        for (i, size) in [
+            1,
+            TAIL_RAW_BYTES - 1,
+            0,
+            TAIL_RAW_BYTES,
+            0,
+            TAIL_RAW_BYTES + 1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chunk = vec![b'a' + i as u8; size];
+            stream.extend_from_slice(&chunk);
+            a.on_output(S, &chunk, i as u64);
+            let start = stream.len().saturating_sub(TAIL_RAW_BYTES);
+            assert_eq!(a.tails[&S], &stream[start..]);
+        }
+    }
+
+    #[test]
+    fn prompt_tail_stays_bounded_after_bursts() {
+        let mut a = agents_with_prompt_hint();
+        let mut burst = vec![b'x'; 64 * 1024];
+        a.on_output(S, &burst, 100);
+        burst.fill(b'y');
+        burst.extend_from_slice(b"Proceed? ");
+        a.on_output(S, &burst, 1000);
+        a.on_output(S, b"(y/n)", 1010);
+
+        let raw = &a.tails[&S];
+        assert_eq!(raw.len(), TAIL_RAW_BYTES);
+        assert_eq!(raw.capacity(), TAIL_RAW_BYTES);
+        let prefix = raw.strip_suffix(b"Proceed? (y/n)").unwrap();
+        assert!(prefix.iter().all(|&b| b == b'y'));
+        a.tick(5000);
+        assert_eq!(a.attention().len(), 1);
+    }
+
+    #[test]
+    fn prompt_hint_text_is_stripped_of_escapes_across_chunks() {
+        let mut a = agents_with_prompt_hint();
         a.on_output(S, b"x", 100);
         // The hint is split by colour codes and across two chunks.
         a.on_output(S, b"Proceed? \x1b[1m(y", 1000);

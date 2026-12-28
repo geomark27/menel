@@ -5,7 +5,7 @@ use menel_core::{CellFlags, Link, Rgb};
 use menel_render::GridSnapshot;
 
 /// Foreground of a hovered link (the theme's cyan).
-pub const LINK_FG: Rgb = Rgb::hex(0x8FBBC0);
+pub const LINK_FG: Rgb = Rgb::hex(0x78CDD5);
 
 /// Whether MENEL opens `uri`: only `http://` and `https://`, scheme in any case, with something
 /// after `//`. Other schemes stay closed on purpose: the Windows shell would run a `file://`

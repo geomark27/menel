@@ -18,9 +18,10 @@ use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
 use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART, FEATURE_SCREEN,
-    FEATURE_WORKTREE_ADD, HostMsg, PROTOCOL_VERSION, ProjectColor, SeqCheck, SessionId,
-    SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1, FEATURE_GIT, FEATURE_QUEUE_V1,
+    FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, PROTOCOL_VERSION, ProjectColor,
+    QueueAction, QueueState, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec,
+    SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -313,7 +314,9 @@ fn hello_and_version_mismatch() {
                     FEATURE_ADOPT,
                     FEATURE_RESTART,
                     FEATURE_SCREEN,
-                    FEATURE_WORKTREE_ADD
+                    FEATURE_WORKTREE_ADD,
+                    FEATURE_AGENT_REPORT_V1,
+                    FEATURE_QUEUE_V1
                 ]
             );
             assert_eq!(host_pid, std::process::id());
@@ -808,6 +811,66 @@ fn reattach_replays_without_gaps() {
         "replay must start right after from_seq"
     );
     assert_contiguous(last, &replay);
+}
+
+#[test]
+fn reconnect_after_ring_eviction_restores_screen_and_live_output() {
+    let limits = Limits {
+        ring_bytes: 8,
+        ..Limits::default()
+    };
+    let host = Host::start_with(
+        unique("evict"),
+        std::env::temp_dir().join(unique("evict")),
+        limits,
+    );
+    let mut original = host.client("original");
+    let id = original.spawn_shell("persistent").id;
+    original.send(ClientMsg::Attach {
+        session: id,
+        from_seq: None,
+    });
+    original.input(id, &echo_cmd("before-reconnect"));
+    let (seen, _) = wait_screen(&mut original, id, "before-reconnect");
+    original.send(ClientMsg::Detach { session: id });
+    original.list();
+    drop(original);
+
+    let mut control = host.client("control");
+    control.input(id, &echo_cmd("while-disconnected"));
+    let (produced, _) = wait_screen(&mut control, id, "while-disconnected");
+    assert!(produced > seen);
+    let mut resumed = host.client("resumed");
+    resumed.send(ClientMsg::Attach {
+        session: id,
+        from_seq: Some(seen),
+    });
+    let seq = resumed.expect(|m| match m {
+        HostMsg::Snapshot {
+            session,
+            seq,
+            vt,
+            size,
+        } if *session == id => {
+            let mut engine = AlacrittyEngine::new(size.cols, size.rows);
+            engine.feed(vt);
+            let lines = engine.snapshot_text();
+            for marker in ["before-reconnect", "while-disconnected"] {
+                assert!(
+                    lines.iter().any(|line| is_output(line, marker)),
+                    "{lines:?}"
+                );
+            }
+            Some(*seq)
+        }
+        HostMsg::Output { .. } => panic!("received partial replay before snapshot"),
+        _ => None,
+    });
+    assert!(seq >= produced);
+    resumed.input(id, &echo_cmd("after-reconnect"));
+    let live = resumed.output_until(id, "after-reconnect");
+    assert_contiguous(seq, &live);
+    assert_eq!(resumed.list().len(), 1);
 }
 
 #[test]
@@ -1535,6 +1598,69 @@ fn metrics_arrive_about_once_per_second() {
     );
 }
 
+/// IPC input to shell response, excluding the UI. Run with --ignored --nocapture.
+#[test]
+#[ignore = "manual latency measurement on an otherwise idle machine"]
+fn input_round_trip_under_background_output() {
+    let host = Host::start("latency");
+    let mut c = host.client("latency");
+    let fg = c.spawn_shell("foreground").id;
+    let bg = c.spawn_shell("background").id;
+    let mut load = host.client("load");
+    for (c, session) in [(&mut c, fg), (&mut load, bg)] {
+        c.send(ClientMsg::Attach {
+            session,
+            from_seq: None,
+        });
+        c.expect(|m| match m {
+            HostMsg::Snapshot { session: s, .. } if *s == session => Some(()),
+            _ => None,
+        });
+    }
+
+    // Only the shell can produce the contiguous marker, never the PTY's input echo.
+    let probe = |c: &mut Client, n: usize| {
+        let cmd = if is_windows() {
+            format!("for %i in ({n}) do @echo reply-%i-end\r")
+        } else {
+            format!("echo reply-$(({n}+0))-end\r")
+        };
+        let marker = format!("reply-{n}-end");
+        let start = Instant::now();
+        c.input(fg, &cmd);
+        c.output_until(fg, &marker);
+        start.elapsed()
+    };
+    for n in 0..5 {
+        probe(&mut c, n);
+    }
+    for phase in ["idle", "loaded"] {
+        let mut samples = Vec::new();
+        for n in 5..105 {
+            if phase == "loaded" {
+                let burst = if is_windows() {
+                    format!("for /l %i in (1,1,128) do @echo load-{n}-%i-end\r")
+                } else {
+                    format!(
+                        "i=1; while [ $i -le 128 ]; do echo load-{n}-$i-end; i=$((i+1)); done\r"
+                    )
+                };
+                load.input(bg, &burst);
+            }
+            samples.push(probe(&mut c, n));
+            if phase == "loaded" {
+                // Bound the backlog to one burst per probe.
+                load.output_until(bg, &format!("load-{n}-128-end"));
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "{phase} n=100 p50={:?} p95={:?} max={:?}",
+            samples[49], samples[94], samples[99]
+        );
+    }
+}
+
 #[test]
 fn slow_client_does_not_stall_others() {
     let limits = Limits {
@@ -1808,6 +1934,108 @@ impl Backend for LosingBackend {
 }
 
 #[test]
+fn concurrent_bursts_preserve_each_sessions_bytes() {
+    use std::sync::mpsc::Sender;
+
+    struct Feed(Sender<Sender<BackendEvent>>);
+
+    impl Backend for Feed {
+        fn name(&self) -> &'static str {
+            "feed"
+        }
+
+        fn spawn(
+            &self,
+            _: SessionId,
+            _: &SessionSpec,
+            events: Sender<BackendEvent>,
+        ) -> std::io::Result<Box<dyn SessionHandle>> {
+            self.0.send(events).unwrap();
+            Ok(Box::new(IdleHandle))
+        }
+    }
+
+    let (tx, rx) = channel();
+    let mut cfg = HostConfig::new(unique("burst"), std::env::temp_dir().join(unique("burst")));
+    cfg.guest = Some(Box::new(Feed(tx)));
+    let host = Host::start_config(cfg);
+    let mut c = host.client("observer");
+    let mut sources = Vec::new();
+    let mut streams = std::collections::HashMap::new();
+    for label in ["alpha", "beta", "gamma", "delta"] {
+        let mut spec = shell_spec(label);
+        spec.kind = SessionKind::Wsl {
+            distro: "test".into(),
+        };
+        let id = c.try_spawn(spec).unwrap().id;
+        let events = rx.recv_timeout(WAIT).unwrap();
+        c.send(ClientMsg::Attach {
+            session: id,
+            from_seq: None,
+        });
+        let start = c.expect(|m| match m {
+            HostMsg::Snapshot { session, seq, .. } if *session == id => Some(*seq),
+            _ => None,
+        });
+        streams.insert(
+            id,
+            (SeqTracker::starting_after(start), Vec::<u8>::new(), 0usize),
+        );
+        sources.push((id, label, events));
+    }
+
+    // Inject at the backend boundary so PTY-specific translations cannot affect the oracle.
+    for i in 0..64 {
+        for (id, label, events) in &sources {
+            let bytes = format!("{label}-{i:02}\r\n").repeat(128).into_bytes();
+            streams.get_mut(id).unwrap().1.extend_from_slice(&bytes);
+            events
+                .send(BackendEvent::Output {
+                    session: *id,
+                    bytes,
+                })
+                .unwrap();
+        }
+    }
+    for (session, _, events) in sources {
+        events
+            .send(BackendEvent::Exited {
+                session,
+                code: Some(0),
+            })
+            .unwrap();
+    }
+    c.expect_within(FLOOD_WAIT, |m| {
+        match m {
+            HostMsg::Output {
+                session,
+                seq,
+                bytes,
+            } => {
+                let (tracker, expected, actual) = streams.get_mut(session).unwrap();
+                assert_eq!(tracker.observe(*seq), SeqCheck::Ok);
+                let end = *actual + bytes.len();
+                assert!(
+                    expected.get(*actual..end) == Some(bytes.as_slice()),
+                    "wrong bytes in {session:?} at {}",
+                    *actual
+                );
+                *actual = end;
+            }
+            HostMsg::SessionState {
+                session,
+                state: SessionState::Exited(_),
+            } => {
+                let (_, expected, actual) = streams.remove(session).unwrap();
+                assert_eq!(actual, expected.len(), "truncated stream for {session:?}");
+            }
+            _ => {}
+        }
+        streams.is_empty().then_some(())
+    });
+}
+
+#[test]
 fn backend_loss_marks_the_session_lost() {
     let mut cfg = HostConfig::new(
         unique("losing"),
@@ -1836,6 +2064,142 @@ fn backend_loss_marks_the_session_lost() {
     c.expect(|m| matches!(m, HostMsg::Error { .. }).then_some(()));
     drop(c);
     host.shutdown();
+}
+
+#[test]
+fn a_queue_outlives_its_client_and_pauses_on_failure() {
+    use std::sync::mpsc::Sender;
+
+    type Spawned = (SessionId, Sender<BackendEvent>);
+    struct Feed(Sender<Spawned>);
+
+    impl Backend for Feed {
+        fn name(&self) -> &'static str {
+            "feed"
+        }
+
+        fn spawn(
+            &self,
+            session: SessionId,
+            _: &SessionSpec,
+            events: Sender<BackendEvent>,
+        ) -> std::io::Result<Box<dyn SessionHandle>> {
+            self.0.send((session, events)).unwrap();
+            Ok(Box::new(IdleHandle))
+        }
+    }
+
+    fn exit((session, events): Spawned, code: i32) {
+        events
+            .send(BackendEvent::Exited {
+                session,
+                code: Some(code),
+            })
+            .unwrap();
+    }
+
+    fn wsl_spec(name: &str) -> SessionSpec {
+        SessionSpec {
+            kind: SessionKind::Wsl {
+                distro: "test".into(),
+            },
+            ..shell_spec(name)
+        }
+    }
+
+    fn queue(c: &mut Client, parent: SessionId, action: QueueAction) -> (bool, Vec<QueueState>) {
+        c.send(ClientMsg::Queue { parent, action });
+        c.expect(|m| match m {
+            HostMsg::QueueStatus { paused, tracks, .. } => {
+                Some((*paused, tracks.iter().map(|t| t.state).collect()))
+            }
+            HostMsg::Error { message, .. } => panic!("queue request failed: {message}"),
+            _ => None,
+        })
+    }
+
+    let (tx, rx) = channel();
+    let mut cfg = HostConfig::new(unique("queue"), std::env::temp_dir().join(unique("queue")));
+    cfg.guest = Some(Box::new(Feed(tx)));
+    let host = Host::start_config(cfg);
+    let mut a = host.client("a");
+    let parent = a.try_spawn(wsl_spec("parent")).unwrap().id;
+    let parent_events = rx.recv_timeout(WAIT).unwrap();
+    let start = || QueueAction::Start {
+        jobs: 1,
+        tracks: vec![wsl_spec("one"), wsl_spec("two"), wsl_spec("three")],
+    };
+    queue(&mut a, parent, start());
+    let first = rx.recv_timeout(WAIT).unwrap();
+    a.send(ClientMsg::Queue {
+        parent,
+        action: start(),
+    });
+    assert_eq!(expect_error(&mut a), ErrorCode::BadRequest);
+    drop(a);
+
+    exit(first, 0);
+    let second = rx.recv_timeout(WAIT).unwrap();
+    let mut b = host.client("b");
+    exit(second, 1);
+    b.expect(|m| {
+        matches!(
+            m,
+            HostMsg::SessionState {
+                state: SessionState::Exited(Some(1)),
+                ..
+            }
+        )
+        .then_some(())
+    });
+    let (paused, states) = queue(&mut b, parent, QueueAction::Status);
+    assert!(paused);
+    assert_eq!(
+        states,
+        [
+            QueueState::Succeeded,
+            QueueState::Failed,
+            QueueState::Pending
+        ]
+    );
+    assert!(rx.try_recv().is_err(), "a paused queue launches nothing");
+
+    queue(&mut b, parent, QueueAction::Resume);
+    let third = rx.recv_timeout(WAIT).unwrap();
+    queue(&mut b, parent, QueueAction::Resume);
+    b.send(ClientMsg::Queue {
+        parent,
+        action: QueueAction::Clear,
+    });
+    assert_eq!(expect_error(&mut b), ErrorCode::BadRequest);
+    assert!(rx.try_recv().is_err(), "a track is never launched twice");
+    exit(third, 0);
+    b.expect(|m| {
+        matches!(
+            m,
+            HostMsg::SessionState {
+                state: SessionState::Exited(Some(0)),
+                ..
+            }
+        )
+        .then_some(())
+    });
+    let (_, states) = queue(&mut b, parent, QueueAction::Clear);
+    assert!(states.is_empty());
+
+    queue(&mut b, parent, start());
+    let active = rx.recv_timeout(WAIT).unwrap();
+    exit(parent_events, 0);
+    b.expect(|m| matches!(m, HostMsg::SessionState { session, state: SessionState::Exited(_) } if *session == parent).then_some(()));
+    let active_id = active.0;
+    exit(active, 0);
+    b.expect(|m| matches!(m, HostMsg::SessionState { session, state: SessionState::Exited(_) } if *session == active_id).then_some(()));
+    let (_, states) = queue(&mut b, parent, QueueAction::Status);
+    assert!(states.is_empty());
+    assert!(
+        rx.try_recv().is_err(),
+        "parent exit cancels pending launches"
+    );
 }
 
 #[test]
