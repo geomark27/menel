@@ -33,6 +33,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0025](0025-folder-picker.md) | Folder picker for Windows and WSL paths; sessions as cards in the workspace form (amends 0015, 0017) | Accepted | Projects from the UI |
 | [0026](0026-native-orchestration.md) | Native, optional multi-agent orchestration (Constellation) | Proposed | M5 (P1–P3) |
 | [0027](0027-agent-reports.md) | Local agent status reports | Proposed | M5 (P3) |
+| [0028](0028-host-queue.md) | A bounded queue of child sessions | Proposed | M5 |
 
 ## Template
 

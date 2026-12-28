@@ -1,0 +1,45 @@
+# ADR-0028 — A bounded queue of child sessions
+
+- **Status:** Proposed
+- **Date:** 2026-12-27
+- **Builds on:** [ADR-0026](0026-native-orchestration.md), [ADR-0023](0023-agent-runs.md)
+
+## Context
+
+A launch limit on a single invocation of `up` leaves deferred work for another invocation.
+A developer running several independent commands needs slots to refill even when the
+client disconnects, with a way to stop scheduling without losing active work.
+
+## Decision
+
+Add a capability-gated local queue to the session host. The CLI resolves a flat saved
+workspace into a fixed list of commands. An explicit start supplies a running parent
+session and a positive concurrency limit. Children inherit the parent's group. Track
+identity is the parent ID plus the unique name within the queue. Only one queue can
+belong to a parent at a time. The host handles launches, counts booting and running
+sessions and advances on process exit. Agent reports never free slots.
+
+The owner may inspect, pause and resume the queue from another client. A failure pauses
+pending launches. Resume continues the remaining work without retrying completed tracks.
+Clear requires no active workers and discards only queue metadata and pending launches.
+Parent exit stops new launches. Host shutdown cannot launch work. Queue state survives
+client disconnects in memory. A host restart never replays commands or restores a queue.
+
+Append IPC variants behind a feature bit. Replies go to the requesting client. Existing
+clients see ordinary sessions. Queue status omits launch arguments and environment values.
+
+## Consequences
+
+Use dedicated flat plans of finite commands. Nested plans, dependency scheduling, durable
+recovery after host restart and automatic worktree preparation remain future steps.
+A successful exit only releases capacity. It does not authorize integration or publication.
+
+## Alternatives considered
+
+A CLI polling loop stops when the client closes and can race concurrent launchers.
+Starting deferred commands on ordinary workspace open would change existing behaviour.
+
+## Revisit if
+
+Revisit queue identity and persistence before supporting host restarts, retries or plans
+with dependencies.

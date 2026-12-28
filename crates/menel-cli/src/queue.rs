@@ -1,0 +1,350 @@
+//! `queue`: the tracks of a flat `menel.toml`, run by the host under a parent session.
+
+use std::time::{Duration, Instant};
+
+use menel_ipc::msg::{
+    ClientMsg, FEATURE_QUEUE_V1, HostMsg, MAX_QUEUE_JOBS, MAX_QUEUE_TRACKS, QueueAction,
+    QueueState, QueueTrack, SessionId, SessionSpec, check_session_name,
+};
+use menel_workspace::DeclaredSession;
+use serde_json::{Value, json};
+
+use crate::client::{CliError, Client, Recv, host_error};
+use crate::commands::{Io, Parsed, parse, put, session_id};
+use crate::format;
+
+const RECEIPT_WAIT: Duration = Duration::from_secs(5);
+
+pub(crate) fn cmd_queue(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
+    let (sub, rest) = args.split_first().ok_or_else(unknown_subcommand)?;
+    match sub.as_str() {
+        "start" => cmd_start(host, rest, io),
+        "status" => cmd_control(host, rest, QueueAction::Status, io),
+        "pause" => cmd_control(host, rest, QueueAction::Pause, io),
+        "resume" => cmd_control(host, rest, QueueAction::Resume, io),
+        "clear" => cmd_control(host, rest, QueueAction::Clear, io),
+        _ => Err(unknown_subcommand()),
+    }
+}
+
+fn unknown_subcommand() -> CliError {
+    CliError::usage(
+        "`queue` needs the subcommand start, status, pause, resume or clear; see `menel-cli queue --help`",
+    )
+}
+
+fn parent_of(p: &Parsed) -> Result<SessionId, CliError> {
+    let parent = session_id(
+        p.opt("parent")
+            .ok_or_else(|| CliError::usage("`queue` needs --parent ID"))?,
+    )?;
+    if parent.0 == 0 {
+        return Err(CliError::usage("--parent must be a positive session id"));
+    }
+    Ok(parent)
+}
+
+fn jobs_of(p: &Parsed) -> Result<u16, CliError> {
+    let jobs = p
+        .num::<u16>("jobs")?
+        .ok_or_else(|| CliError::usage("`queue start` needs --jobs N"))?;
+    if !(1..=MAX_QUEUE_JOBS).contains(&jobs) {
+        return Err(CliError::usage(format!(
+            "--jobs must be between 1 and {MAX_QUEUE_JOBS}"
+        )));
+    }
+    Ok(jobs)
+}
+
+/// The specs to queue, in file order. They carry no project: the host gives them the parent's.
+fn tracks_of(declared: Vec<DeclaredSession>) -> Result<Vec<SessionSpec>, CliError> {
+    if declared.is_empty() {
+        return Err(CliError::usage("the workspace declares no sessions"));
+    }
+    if declared.len() > MAX_QUEUE_TRACKS {
+        return Err(CliError::usage(format!(
+            "a queue takes at most {MAX_QUEUE_TRACKS} tracks, the workspace declares {}",
+            declared.len()
+        )));
+    }
+    declared
+        .into_iter()
+        .map(|d| {
+            if d.parent.is_some() {
+                return Err(CliError::usage(format!(
+                    "session `{}`: a queue does not take nested sessions (`parent`)",
+                    d.name
+                )));
+            }
+            check_session_name(&d.name).map_err(CliError::usage)?;
+            Ok(SessionSpec {
+                group: None,
+                parent: None,
+                declared: false,
+                color: None,
+                ..d.spec
+            })
+        })
+        .collect()
+}
+
+fn cmd_start(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
+    let p = parse("queue", args, &["dry-run", "json"], &["parent", "jobs"])?;
+    p.exact("queue", 1)?;
+    let parent = parent_of(&p)?;
+    let jobs = jobs_of(&p)?;
+    let tracks = tracks_of(crate::workspace::load(&p.pos, io)?.declared)?;
+    if p.flag("dry-run") {
+        return put(io.out, &render_plan(parent, jobs, &tracks, p.flag("json")));
+    }
+    request(
+        host,
+        parent,
+        QueueAction::Start { jobs, tracks },
+        p.flag("json"),
+        io,
+    )
+}
+
+fn cmd_control(
+    host: &str,
+    args: &[String],
+    action: QueueAction,
+    io: &mut Io,
+) -> Result<(), CliError> {
+    let p = parse("queue", args, &["json"], &["parent"])?;
+    p.exact("queue", 0)?;
+    request(host, parent_of(&p)?, action, p.flag("json"), io)
+}
+
+/// The `--dry-run` report. Environment variables are left out: they may hold secrets.
+fn render_plan(parent: SessionId, jobs: u16, tracks: &[SessionSpec], as_json: bool) -> String {
+    if as_json {
+        let tracks: Vec<Value> = tracks
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "kind": format::kind_str(&t.kind),
+                    "program": t.program,
+                    "args": t.args,
+                    "cwd": t.cwd,
+                })
+            })
+            .collect();
+        return format!(
+            "{}\n",
+            json!({"dry_run": true, "parent": parent.0, "jobs": jobs, "tracks": tracks})
+        );
+    }
+    let rows: Vec<Vec<String>> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            vec![
+                (i + 1).to_string(),
+                t.name.clone(),
+                format::kind_str(&t.kind),
+                t.program.clone(),
+                // A JSON array keeps argument boundaries, and a multi-line one on its row.
+                json!(t.args).to_string(),
+                t.cwd.clone().unwrap_or_else(|| "-".into()),
+            ]
+        })
+        .collect();
+    format!(
+        "parent={} jobs={jobs}\n{}",
+        parent.0,
+        format::render_table(&["ORDER", "TRACK", "KIND", "PROGRAM", "ARGS", "CWD"], &rows)
+    )
+}
+
+/// Sends one queue action to a running host and prints the status it answers with.
+fn request(
+    host: &str,
+    parent: SessionId,
+    action: QueueAction,
+    as_json: bool,
+    io: &mut Io,
+) -> Result<(), CliError> {
+    let mut c = Client::connect(host, "menel-cli")?;
+    if !c.features().iter().any(|f| f == FEATURE_QUEUE_V1) {
+        return Err(CliError::error("the host is too old for queue"));
+    }
+    c.send(ClientMsg::Queue { parent, action })?;
+    let deadline = Instant::now() + RECEIPT_WAIT;
+    loop {
+        match c.recv(deadline.saturating_duration_since(Instant::now())) {
+            Recv::Msg((
+                _,
+                HostMsg::QueueStatus {
+                    parent: p,
+                    jobs,
+                    paused,
+                    tracks,
+                },
+            )) if p == parent => {
+                return put(
+                    io.out,
+                    &render_status(parent, jobs, paused, &tracks, as_json),
+                );
+            }
+            Recv::Msg((_, HostMsg::Error { code, message })) => {
+                return Err(host_error(code, &message));
+            }
+            // Unrelated events must not extend the wait.
+            Recv::Msg(_) if Instant::now() < deadline => {}
+            Recv::Msg(_) | Recv::Timeout => {
+                return Err(CliError::error("the host did not answer in time"));
+            }
+            Recv::Closed => return Err(CliError::error("the host closed the connection")),
+        }
+    }
+}
+
+fn queue_state_str(s: &QueueState) -> &'static str {
+    match s {
+        QueueState::Pending => "pending",
+        QueueState::Booting => "booting",
+        QueueState::Running => "running",
+        QueueState::Succeeded => "succeeded",
+        QueueState::Failed => "failed",
+    }
+}
+
+fn render_status(
+    parent: SessionId,
+    jobs: u16,
+    paused: bool,
+    tracks: &[QueueTrack],
+    as_json: bool,
+) -> String {
+    if as_json {
+        let tracks: Vec<Value> = tracks
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "session": t.session.map(|s| s.0),
+                    "state": queue_state_str(&t.state),
+                })
+            })
+            .collect();
+        return format!(
+            "{}\n",
+            json!({"parent": parent.0, "jobs": jobs, "paused": paused, "tracks": tracks})
+        );
+    }
+    let rows: Vec<Vec<String>> = tracks
+        .iter()
+        .map(|t| {
+            vec![
+                t.name.clone(),
+                t.session.map_or("-".into(), |s| s.0.to_string()),
+                queue_state_str(&t.state).to_string(),
+            ]
+        })
+        .collect();
+    format!(
+        "parent={} jobs={jobs} paused={paused}\n{}",
+        parent.0,
+        format::render_table(&["TRACK", "SESSION", "STATE"], &rows)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use menel_ipc::msg::{SessionKind, Size};
+
+    fn declared(name: &str, parent: Option<&str>) -> DeclaredSession {
+        DeclaredSession {
+            name: name.into(),
+            parent: parent.map(str::to_string),
+            spec: SessionSpec {
+                name: name.into(),
+                kind: SessionKind::Native,
+                program: "sh".into(),
+                args: vec!["-c".into(), "make test".into()],
+                cwd: Some("/w".into()),
+                env: vec![("TOKEN".into(), "hidden-value".into())],
+                size: Size { cols: 80, rows: 24 },
+                group: Some("w".into()),
+                parent: None,
+                declared: true,
+                color: None,
+            },
+        }
+    }
+
+    fn parsed(args: &[&str]) -> Parsed {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        parse("queue", &args, &[], &["parent", "jobs"]).unwrap()
+    }
+
+    #[test]
+    fn parent_and_jobs_are_required_and_bounded() {
+        assert_eq!(parent_of(&parsed(&["--parent", "3"])), Ok(SessionId(3)));
+        for bad in [&[][..], &["--parent", "0"], &["--parent", "-1"]] {
+            assert!(parent_of(&parsed(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(jobs_of(&parsed(&["--jobs", "1"])), Ok(1));
+        let over = (u32::from(MAX_QUEUE_JOBS) + 1).to_string();
+        for bad in [&[][..], &["--jobs", "0"], &["--jobs", &over]] {
+            assert!(jobs_of(&parsed(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tracks_keep_file_order_and_drop_the_workspace_project() {
+        let tracks = tracks_of(vec![declared("b", None), declared("a", None)]).unwrap();
+        let names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["b", "a"]);
+        assert!(
+            tracks
+                .iter()
+                .all(|t| t.group.is_none() && !t.declared && t.env.len() == 1)
+        );
+    }
+
+    #[test]
+    fn nested_empty_and_oversized_queues_are_refused() {
+        assert!(tracks_of(vec![]).is_err());
+        assert!(tracks_of(vec![declared("a", None), declared("b", Some("a"))]).is_err());
+        let many = |n: usize| (0..n).map(|i| declared(&format!("t{i}"), None)).collect();
+        assert!(tracks_of(many(MAX_QUEUE_TRACKS)).is_ok());
+        assert!(tracks_of(many(MAX_QUEUE_TRACKS + 1)).is_err());
+    }
+
+    #[test]
+    fn the_plan_never_shows_the_environment() {
+        let tracks = tracks_of(vec![declared("a", None)]).unwrap();
+        for as_json in [false, true] {
+            let out = render_plan(SessionId(3), 2, &tracks, as_json);
+            assert!(out.contains("make test"), "{out}");
+            assert!(
+                !out.contains("TOKEN") && !out.contains("hidden-value"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_json_uses_lowercase_states() {
+        let tracks = [QueueTrack {
+            name: "a".into(),
+            session: None,
+            state: QueueState::Pending,
+        }];
+        let out = render_status(SessionId(3), 2, true, &tracks, true);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            json!({
+                "parent": 3,
+                "jobs": 2,
+                "paused": true,
+                "tracks": [{"name": "a", "session": null, "state": "pending"}],
+            })
+        );
+    }
+}

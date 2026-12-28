@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
 use menel_ipc::msg::{
-    AttentionId, ClientMsg, FEATURE_ADOPT, HostMsg, SessionId, SessionInfo, Size,
+    AttentionId, ClientMsg, FEATURE_ADOPT, FEATURE_QUEUE_V1, HostMsg, QueueAction, SessionId,
+    SessionInfo, Size,
 };
 use menel_render::{Rect, Renderer};
 use menel_update::{Applied, Progress, Release, UpdateError};
@@ -52,6 +53,7 @@ use crate::layout_store::{self, SavedFocus};
 use crate::links;
 use crate::open_pane;
 use crate::palette::{self, Action, KnownItem, Outcome, Palette};
+use crate::queue;
 use crate::restart::Restarts;
 use crate::selection::{self, ClickTracker};
 use crate::settings::{self, Discard, Route, Section, Settings};
@@ -515,6 +517,8 @@ struct App {
     retry_tx: Option<Sender<()>>,
     retry_pending: bool,
     adopt_enabled: bool,
+    /// The connected host has [`FEATURE_QUEUE_V1`].
+    queue_enabled: bool,
     /// The lost sessions of this connection were announced (ADR-0018).
     lost_noticed: bool,
     updater: Updater,
@@ -611,6 +615,7 @@ impl App {
             retry_tx: None,
             retry_pending: false,
             adopt_enabled: false,
+            queue_enabled: false,
             lost_noticed: false,
             updater: Updater::new(menel_update::CURRENT),
             closing_for_update: false,
@@ -763,6 +768,7 @@ impl App {
         let mut out = Vec::new();
         let mut closed = false;
         let mut got_list = false;
+        let mut queue_status = None;
         if let Some(c) = &self.client {
             while let Some(r) = c.try_recv() {
                 match r {
@@ -771,6 +777,16 @@ impl App {
                             out.extend(self.pending.ready(info).into_iter().map(ClientMsg::Spawn));
                         }
                         got_list |= matches!(m, HostMsg::Sessions(_));
+                        if let HostMsg::QueueStatus {
+                            parent,
+                            paused,
+                            tracks,
+                            ..
+                        } = &m
+                        {
+                            let name = self.state.sessions.get(parent).map(|s| &*s.info.name);
+                            queue_status = Some(queue::banner(*parent, name, *paused, tracks));
+                        }
                         out.extend(self.state.apply_at(m, at));
                     }
                     Recv::Closed => {
@@ -801,6 +817,9 @@ impl App {
         }
         if got_list {
             out.extend(self.start_workspace());
+        }
+        if let Some(text) = queue_status {
+            self.banner(text);
         }
         // After the other startup banners, so none of them hides it.
         self.state.announce_attention(Instant::now());
@@ -1306,6 +1325,10 @@ impl App {
 
     // ----- command palette -------------------------------------------------------------------
 
+    fn queue_available(&self) -> bool {
+        self.queue_enabled && matches!(self.state.host, crate::view::vm::HostStatus::Connected)
+    }
+
     fn toggle_palette(&mut self) {
         self.shell_menu = None;
         if self.palette.take().is_none() {
@@ -1327,6 +1350,12 @@ impl App {
             let lost = self.state.restart_lost().len();
             if lost > 0 {
                 entries.insert(0, palette::restart_lost_entry(lost));
+            }
+            if self.queue_available()
+                && let Some(id) = self.state.focused
+                && let Some(s) = self.state.sessions.get(&id)
+            {
+                entries.extend(queue::entries(id, &s.info.name));
             }
             self.palette = Some(Palette::new(entries));
             self.cancel_held();
@@ -1441,6 +1470,18 @@ impl App {
                 let msgs = self.state.restart_lost();
                 self.banner(restarting_banner(msgs.len()));
                 self.send(msgs);
+            }
+            Action::Queue { parent, command } => {
+                // The connection may have changed while the palette was open.
+                if !self.queue_available() {
+                    return self.banner("The host cannot control queues right now".into());
+                }
+                let action = match command {
+                    queue::Command::Status => QueueAction::Status,
+                    queue::Command::Pause => QueueAction::Pause,
+                    queue::Command::Resume => QueueAction::Resume,
+                };
+                self.send(vec![ClientMsg::Queue { parent, action }]);
             }
             Action::SaveAsNamed { name } => self.save_as_named(name),
             Action::AddToWorkspace => self.add_to_workspace(),
@@ -4370,6 +4411,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = client.send(ClientMsg::List);
                 self.state.set_host_features(client.features());
                 self.adopt_enabled = client.features().iter().any(|f| f == FEATURE_ADOPT);
+                self.queue_enabled = client.features().iter().any(|f| f == FEATURE_QUEUE_V1);
                 self.client = Some(client);
                 self.after_change(Vec::new());
             }

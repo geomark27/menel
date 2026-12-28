@@ -28,6 +28,11 @@ pub const FEATURE_WORKTREE_ADD: &str = "worktree-add";
 /// Direct receipts for explicit agent states (ADR-0027).
 pub const FEATURE_AGENT_REPORT_V1: &str = "agent-report-v1";
 
+/// A bounded queue of independent child sessions (ADR-0028).
+pub const FEATURE_QUEUE_V1: &str = "queue-v1";
+pub const MAX_QUEUE_TRACKS: usize = 64;
+pub const MAX_QUEUE_JOBS: u16 = 16;
+
 /// Most lines a `ClientMsg::ScreenText` gets back; the host clamps larger requests.
 pub const MAX_SCREEN_LINES: u32 = 2_000;
 
@@ -285,6 +290,33 @@ pub struct AttentionItem {
     pub ts_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueAction {
+    Start { jobs: u16, tracks: Vec<SessionSpec> },
+    Status,
+    Pause,
+    Resume,
+    Clear,
+}
+
+/// Process lifecycle only. Agent state and attention are independent of scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueState {
+    Pending,
+    Booting,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// Public queue row. Launch arguments and environment values stay private to the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueTrack {
+    pub name: String,
+    pub session: Option<SessionId>,
+    pub state: QueueState,
+}
+
 /// Message from a client to the host.
 ///
 /// Wire format rule (ADR-0014): variant order is part of the format. New variants go at the end;
@@ -374,6 +406,10 @@ pub enum ClientMsg {
         kind: String,
         state: AgentState,
         message: Option<String>,
+    },
+    Queue {
+        parent: SessionId,
+        action: QueueAction,
     },
 }
 
@@ -480,6 +516,13 @@ pub enum HostMsg {
     AgentReportAccepted {
         session: SessionId,
     },
+    /// Reply to the requesting client only. An empty list confirms a successful clear.
+    QueueStatus {
+        parent: SessionId,
+        jobs: u16,
+        paused: bool,
+        tracks: Vec<QueueTrack>,
+    },
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
@@ -580,6 +623,22 @@ impl SeqTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_status_round_trip() {
+        let status = HostMsg::QueueStatus {
+            parent: SessionId(4),
+            jobs: 2,
+            paused: true,
+            tracks: vec![QueueTrack {
+                name: "compile".into(),
+                session: Some(SessionId(5)),
+                state: QueueState::Running,
+            }],
+        };
+        let bytes = postcard::to_stdvec(&status).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), status);
+    }
 
     #[test]
     fn agent_report_contract() {
@@ -700,6 +759,13 @@ mod tests {
             ClientMsg::Hello {
                 version: PROTOCOL_VERSION,
                 client: "cli".into(),
+            },
+            ClientMsg::Queue {
+                parent: SessionId(4),
+                action: QueueAction::Start {
+                    jobs: 1,
+                    tracks: vec![spec.clone()],
+                },
             },
             ClientMsg::Spawn(spec),
             ClientMsg::Attach {

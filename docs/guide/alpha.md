@@ -156,6 +156,47 @@ next invocation. Check the preview before repeating a workspace with one-shot co
 The limit applies only to this CLI call. Opening the workspace in the UI still uses the
 normal launch behaviour.
 
+### Run a queue of child sessions
+
+Use a queue when commands should start as slots become available. The host must be
+running and advertise `queue-v1`. Use the CLI for that host, for example `menel-cli.exe`
+for the Windows host. From the repository root, first check the parent ID with
+`menel-cli ls`. Replace 42 with the ID of a running session you want to keep open.
+
+```sh
+menel-cli queue start examples/queue --parent 42 --jobs 2 --dry-run
+menel-cli queue start examples/queue --parent 42 --jobs 2
+menel-cli queue status --parent 42 --json
+```
+
+The [example](../../examples/queue/menel.toml) prints the versions of Git, Rust and Cargo.
+The preview runs offline. It shows arguments and working directories, omits environment
+values and cannot verify the parent. Review the file before starting. The host receives
+the resolved plan once. Changing the file later leaves the queue unchanged.
+
+Use a flat `menel.toml` with 1–64 uniquely named sessions and no `parent` fields. Each
+track becomes a visible child of the selected parent and joins its project. Give each
+track a finite command. Interactive shells and agents keep their slots until they exit.
+Use distinct `cwd` values for worktrees you have already prepared. A queue does not
+create worktrees. Avoid launching the same commands separately via `up`.
+
+- `--jobs` accepts 1–16. Booting and running workers count towards this per-queue limit.
+  The parent occupies no slot. A successful exit starts the next pending track in file
+  order. An agent report, including `done`, cannot free a slot.
+- Focus the parent and open Ctrl+Shift+P. **Queue status**, **Pause queue** and
+  **Resume queue** name the target session. The CLI equivalents are
+  `menel-cli queue pause --parent 42` and `menel-cli queue resume --parent 42`.
+- A failed launch, nonzero exit, kill or lost worker pauses further launches. Running
+  workers continue. Resume skips failed tracks. Check status for individual outcomes.
+  The CLI exit code describes the request itself. A successful start is not a test result.
+- One queue belongs to each parent. A second start is rejected until you run
+  `menel-cli queue clear --parent 42`. Clear requires no active workers. It discards
+  pending work and queue metadata while preserving session history. Status then shows
+  zero jobs and an empty track list.
+- Closing the UI or CLI leaves the queue running. Ending the parent discards its queue
+  and stops new launches. Queue state lives in host memory and is lost on host restart.
+  Ordinary workspace launches keep their current behaviour.
+
 ### Mission Control and attention
 
 Press Ctrl+Shift+P and choose **Mission Control**. Filter by project, session, agent or
