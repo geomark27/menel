@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: codex:orchestrator, claude:implementer
 pr: pending
-version: unreleased
+version: v0.5.5
 ---
 
 # P3 local agent reports and adapter interoperability

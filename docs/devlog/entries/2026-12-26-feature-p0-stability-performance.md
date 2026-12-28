@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: codex:orchestrator, codex:review, claude:review
 pr: pending
-version: unreleased
+version: v0.5.5
 ---
 
 # P0 terminal stability and performance
