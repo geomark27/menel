@@ -36,14 +36,14 @@ de diseño*.
 ## Tokens
 
 - **Colours:**
-  - VOID (window, `#292929`), OBSIDIAN (panes, cards, the active project block, `#303030`),
-    ELEVATED (palette, switcher, popovers, dropdowns, sheets, `#383838`), NEBULA (hairlines,
-    selected rows, Secondary fills, `#444444`) and NEBULA_2 (the selected segment, switch
-    tracks, `#4E4E4E`): pure greys, no tint;
-  - STAR and SILVER for text;
-  - DIM for inactive marks, still 4.5:1 on every surface (a test checks STAR, SILVER and DIM on
+  - VOID (window, `#1E1E1E`), OBSIDIAN (panes, cards, the active project block, `#262626`),
+    ELEVATED (palette, switcher, popovers, dropdowns, sheets, `#303030`), NEBULA (hairlines,
+    selected rows, Secondary fills, `#3C3C3C`) and NEBULA_2 (the selected segment, switch
+    tracks, `#484848`): pure greys, no tint;
+  - STAR (`#F2F2F2`) and SILVER (`#C0C0C0`) for text;
+  - DIM (`#999999`) for inactive marks, still 4.5:1 on every surface (a test checks STAR, SILVER and DIM on
     VOID, OBSIDIAN and ELEVATED);
-  - CYAN as the accent (`#8FBBC0`, a muted cyan), and FOCUS_SOFT (CYAN at about 60 %) for the focused pane's line;
+  - CYAN as the accent (`#78CDD5`), and FOCUS_SOFT (CYAN at about 60 %) for the focused pane's line;
   - WORKING, WAITING, DONE, FAILED and IDLE for status;
   - SCRIM behind dialogs;
   - the project palette (below).
