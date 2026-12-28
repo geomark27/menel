@@ -27,10 +27,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
-    BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART,
-    FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, MAX_SCREEN_LINES, MetricsScope,
-    PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState,
-    Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
+    AgentState, BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1,
+    FEATURE_GIT, FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, MAX_SCREEN_LINES,
+    MetricsScope, PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec,
+    SessionState, Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
+    validate_agent_report,
 };
 use menel_ipc::transport::Connection;
 
@@ -601,6 +602,7 @@ impl Core {
                             FEATURE_RESTART.into(),
                             FEATURE_SCREEN.into(),
                             FEATURE_WORKTREE_ADD.into(),
+                            FEATURE_AGENT_REPORT_V1.into(),
                         ],
                     },
                 );
@@ -690,7 +692,44 @@ impl Core {
                 base,
                 reuse,
             }),
+            ClientMsg::AgentReport {
+                session,
+                kind,
+                state,
+                message,
+            } => self.agent_report(id, session, &kind, state, message.as_deref()),
         }
+    }
+
+    fn agent_report(
+        &mut self,
+        client: ClientId,
+        id: SessionId,
+        kind: &str,
+        state: AgentState,
+        message: Option<&str>,
+    ) {
+        let Some(s) = self.sessions.get(&id) else {
+            return self.unknown_session(client, id);
+        };
+        if s.info.state != SessionState::Running {
+            return self.deliver(client, err(ErrorCode::BadRequest, "session is not running"));
+        }
+        if let Err(e) = validate_agent_report(kind, state, message) {
+            return self.deliver(client, err(ErrorCode::BadRequest, e));
+        }
+        if self.agents.reported_kind(id).is_some_and(|k| k != kind) {
+            return self.deliver(
+                client,
+                err(
+                    ErrorCode::BadRequest,
+                    "the session already reports another agent kind",
+                ),
+            );
+        }
+        let out = self.agents.on_report(id, kind, state, message, now_ms());
+        self.broadcast_agent_msgs(out);
+        self.deliver(client, HostMsg::AgentReportAccepted { session: id });
     }
 
     /// Brings one client up to date: the session list, the agents currently detected and one

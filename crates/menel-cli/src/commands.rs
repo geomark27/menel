@@ -63,6 +63,8 @@ Commands:
   attention [--json]               list open attention items
   ack ID                           acknowledge an attention item
   notify [--session ID] TEXT       raise a notification (default session: MENEL_SESSION_ID)
+  report [--session ID] [--file PATH] [--json]
+                                   report an agent's state from a JSON document
   watch [--seconds S] [--json] [--metrics]
                                    live event feed
   wait ID... [--until STATES] [--any] [--timeout SECS] [--json]
@@ -141,6 +143,9 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
         "ack" => "Usage: menel-cli ack ID\n\nMarks an attention item as handled.\n",
         "notify" => {
             "Usage: menel-cli notify [--session ID] TEXT\n\nRaises a user-visible notification (for agent hooks). Without --session the session is\nMENEL_SESSION_ID when set (the host sets it in every session), else none.\n"
+        }
+        "report" => {
+            "Usage: menel-cli report [--session ID] [--file PATH] [--json]\n\nReports an agent's state for a session (for agent hooks). Reads one JSON document of at most\n4096 bytes from --file PATH, else from stdin:\n  {\"version\":1,\"agent\":\"claude\",\"state\":\"waiting\",\"message\":\"Approve?\"}\nagent: 1 to 64 ASCII letters, digits, `.`, `_` or `-`. state: starting, working, waiting,\nidle, done or failed. message is optional, only with waiting: up to 512 bytes, not blank, no\ncontrol characters. Other or repeated fields are rejected. The session is --session ID, else\nMENEL_SESSION_ID. Waits up to 5 s for the host's receipt; --json prints\n{\"session\":N,\"accepted\":true}. Exit 1 on an invalid document, a host error or a host too old\nfor reports.\n"
         }
         "watch" => {
             "Usage: menel-cli watch [--seconds S] [--json] [--metrics]\n\nPrints one line per event until S seconds pass (default: until the host closes).\n--json prints NDJSON; --metrics also prints Metrics samples.\n"
@@ -400,6 +405,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             _ => cmd_agents(&host, rest, io),
         },
         "attention" => cmd_attention(&host, rest, io),
+        "report" => crate::report::cmd_report(&host, rest, io),
         "ack" => {
             let p = parse(name, rest, &[], &[])?;
             p.exact(name, 1)?;

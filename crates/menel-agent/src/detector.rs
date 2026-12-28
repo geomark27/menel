@@ -56,7 +56,8 @@ pub enum DetectorEvent {
         /// Confidence in the new state.
         confidence: Confidence,
     },
-    /// An agent's process is gone (always preceded by its terminal `AgentState`).
+    /// An agent is gone: preceded by its terminal `AgentState`, unless an explicit report
+    /// replaced it.
     AgentGone {
         /// Agent concerned.
         agent: AgentId,
@@ -118,12 +119,16 @@ struct Agent {
     exiting_since: Option<u64>,
     cpu_prev: Option<(u64, u64)>,
     waiting_attention: Option<AttentionId>,
+    /// Message of the latest explicit report.
+    message: Option<String>,
 }
 
 #[derive(Default)]
 struct SessionRec {
     agents: Vec<Agent>,
     last_title: Option<String>,
+    /// `agents` holds the single agent of explicit reports and inference is off.
+    reported: bool,
 }
 
 struct Ids {
@@ -205,6 +210,9 @@ impl Detector {
         let entities = classify(&self.templates, procs);
         let leader = procs.first().map(|p| (p.pid, p.start_time));
         let rec = self.sessions.entry(session).or_default();
+        if rec.reported {
+            return out;
+        }
 
         // Agents that vanished (including pid reuse: same pid, new start_time).
         let mut i = 0;
@@ -260,6 +268,7 @@ impl Detector {
                 exiting_since: None,
                 cpu_prev: None,
                 waiting_attention: None,
+                message: None,
             });
             out.push(DetectorEvent::AgentDetected(AgentInfo {
                 id,
@@ -384,9 +393,113 @@ impl Detector {
         out
     }
 
+    /// An agent reported its own state. From the first report until the session exits, one
+    /// logical agent (pid 0, `High` confidence) replaces the inferred ones and no observation
+    /// changes it. The caller validates the report; `kind` is fixed by the first one.
+    /// Repeating a report does nothing, and a new `message` while waiting raises a new item.
+    pub fn on_report(
+        &mut self,
+        session: SessionId,
+        kind: &str,
+        state: AgentState,
+        message: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<DetectorEvent> {
+        let mut out = Vec::new();
+        let rec = self.sessions.entry(session).or_default();
+        let first = !rec.reported;
+        if first {
+            rec.reported = true;
+            for a in rec.agents.drain(..) {
+                if let Some(id) = a.waiting_attention {
+                    out.push(DetectorEvent::AttentionResolved(id));
+                }
+                out.push(DetectorEvent::AgentGone { agent: a.id });
+            }
+            let id = AgentId(self.ids.agent);
+            self.ids.agent += 1;
+            let kind = AgentKind(kind.to_owned());
+            rec.agents.push(Agent {
+                id,
+                kind: kind.clone(),
+                pid: 0,
+                start_time: 0,
+                parent: None,
+                state: AgentState::Starting,
+                confidence: Confidence::High,
+                last_activity_ms: now_ms,
+                hint: None,
+                hint_at_ms: 0,
+                is_leader: true,
+                exiting_since: None,
+                cpu_prev: None,
+                waiting_attention: None,
+                message: None,
+            });
+            out.push(DetectorEvent::AgentDetected(AgentInfo {
+                id,
+                session,
+                kind,
+                pid: 0,
+                parent: None,
+                state: AgentState::Starting,
+                confidence: Confidence::High,
+            }));
+        }
+        let Some(a) = rec.agents.first_mut() else {
+            return out;
+        };
+        if !first && a.state == state && a.message.as_deref() == message {
+            return out;
+        }
+        a.message = message.map(str::to_owned);
+        // Still waiting, but on something else: the old item is stale.
+        if a.state == AgentState::WaitingForInput
+            && state == a.state
+            && let Some(id) = a.waiting_attention.take()
+        {
+            out.push(DetectorEvent::AttentionResolved(id));
+        }
+        set_state(a, state, Confidence::High, &mut out);
+        let (kind, text) = match state {
+            AgentState::WaitingForInput => (
+                AttentionKind::WaitingForInput,
+                message.map_or_else(
+                    || format!("{} is waiting for input", a.kind.0),
+                    str::to_owned,
+                ),
+            ),
+            AgentState::Done => (AttentionKind::Done, format!("{} finished", a.kind.0)),
+            AgentState::Failed => (AttentionKind::Failed, format!("{} failed", a.kind.0)),
+            AgentState::Starting | AgentState::Working | AgentState::Idle => return out,
+        };
+        let id = AttentionId(self.ids.attention);
+        self.ids.attention += 1;
+        if state == AgentState::WaitingForInput {
+            a.waiting_attention = Some(id);
+        }
+        out.push(DetectorEvent::Attention(AttentionItem {
+            id,
+            kind,
+            session,
+            agent: Some(a.id),
+            text,
+            ts_ms: now_ms,
+        }));
+        out
+    }
+
+    /// Kind of the session's explicitly reporting agent, if it has one.
+    pub fn reported_kind(&self, session: SessionId) -> Option<&str> {
+        let rec = self.sessions.get(&session).filter(|r| r.reported)?;
+        rec.agents.first().map(|a| a.kind.0.as_str())
+    }
+
     /// The session ended. Its live leader agent finishes with the exit code (`Done` for 0,
     /// `Failed` otherwise); an unknown code (`None`) is `Done` with `Low` confidence. Other
-    /// agents of the session end as `Done` with `Low` confidence.
+    /// agents of the session end as `Done` with `Low` confidence. An agent that already reported
+    /// `Done` or `Failed` leaves without a second alert, unless a reported `Done` is followed by
+    /// a non-zero exit code.
     pub fn on_session_exit(
         &mut self,
         session: SessionId,
@@ -397,6 +510,11 @@ impl Detector {
         self.advance(session, now_ms, &mut out);
         if let Some(rec) = self.sessions.remove(&session) {
             for a in rec.agents {
+                let exit_contradicts = a.state == AgentState::Done && code.is_some_and(|c| c != 0);
+                if rec.reported && is_terminal(a.state) && !exit_contradicts {
+                    out.push(DetectorEvent::AgentGone { agent: a.id });
+                    continue;
+                }
                 let outcome = if a.is_leader {
                     Outcome::Code(code)
                 } else {
@@ -425,11 +543,12 @@ impl Detector {
     /// agent whose template has prompt hints. Lets the host skip building the text otherwise.
     pub fn wants_output_tail(&self, session: SessionId) -> bool {
         self.sessions.get(&session).is_some_and(|rec| {
-            rec.agents.iter().any(|a| {
-                self.templates
-                    .iter()
-                    .any(|t| t.kind == a.kind.0 && t.prompt_hints.iter().any(|h| !h.is_empty()))
-            })
+            !rec.reported
+                && rec.agents.iter().any(|a| {
+                    self.templates
+                        .iter()
+                        .any(|t| t.kind == a.kind.0 && t.prompt_hints.iter().any(|h| !h.is_empty()))
+                })
         })
     }
 
@@ -445,7 +564,7 @@ impl Detector {
 
     fn advance(&mut self, session: SessionId, now: u64, out: &mut Vec<DetectorEvent>) {
         let cfg = self.config.clone();
-        let Some(rec) = self.sessions.get_mut(&session) else {
+        let Some(rec) = self.sessions.get_mut(&session).filter(|r| !r.reported) else {
             return;
         };
         let mut i = 0;
@@ -514,7 +633,7 @@ impl Detector {
         out: &mut Vec<DetectorEvent>,
     ) {
         let grace = self.config.hint_grace_ms;
-        let Some(rec) = self.sessions.get_mut(&session) else {
+        let Some(rec) = self.sessions.get_mut(&session).filter(|r| !r.reported) else {
             return;
         };
         for a in &mut rec.agents {
