@@ -28,10 +28,10 @@ use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
     AgentState, BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1,
-    FEATURE_GIT, FEATURE_QUEUE_V1, FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg,
-    MAX_SCREEN_LINES, MetricsScope, PROTOCOL_VERSION, ProjectColor, QueueAction, SessionId,
-    SessionInfo, SessionKind, SessionSpec, SessionState, Size, WSL_LOGIN_SHELL, check_group_name,
-    check_session_name, validate_agent_report,
+    FEATURE_GIT, FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1, FEATURE_RESTART, FEATURE_SCREEN,
+    FEATURE_WORKTREE_ADD, HostMsg, MAX_SCREEN_LINES, MessageAction, MetricsScope, PROTOCOL_VERSION,
+    ProjectColor, QueueAction, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState,
+    Size, WSL_LOGIN_SHELL, check_group_name, check_session_name, validate_agent_report,
 };
 use menel_ipc::transport::Connection;
 
@@ -356,6 +356,7 @@ pub(crate) struct Core {
     sessions: BTreeMap<SessionId, Session>,
     /// Keyed by parent. A queue lives only while its parent runs, so it is bounded by the
     /// running sessions. Never persisted.
+    messaging: crate::messaging::Messaging,
     queues: BTreeMap<SessionId, TaskQueue>,
     clients: HashMap<ClientId, Client>,
     agents: Agents,
@@ -437,6 +438,7 @@ impl Core {
             next_session: parts.state.next_session_id,
             next_git_job: 0,
             sessions,
+            messaging: Default::default(),
             queues: BTreeMap::new(),
             clients: HashMap::new(),
             agents: Agents::with_templates(
@@ -560,7 +562,10 @@ impl Core {
     fn broadcast(&mut self, msg: HostMsg) {
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for id in ids {
-            self.deliver(id, msg.clone());
+            // An adapter may sit on stdin indefinitely between polls.
+            if !self.messaging.is_adapter(id) {
+                self.deliver(id, msg.clone());
+            }
         }
     }
 
@@ -570,6 +575,13 @@ impl Core {
             self.dirty = true;
         }
         for m in msgs {
+            match &m {
+                HostMsg::AgentGone { agent } => self.messaging.agent_gone(*agent),
+                HostMsg::AgentDetected(info) if info.parent.is_none() => {
+                    self.messaging.observe(info.session, info.id)
+                }
+                _ => {}
+            }
             self.broadcast(m);
         }
     }
@@ -579,6 +591,7 @@ impl Core {
     }
 
     fn remove_client(&mut self, id: ClientId) {
+        self.messaging.disconnect(id);
         if let Some(c) = self.clients.remove(&id) {
             c.sink.alive.store(false, Ordering::Release);
             c.sink.close();
@@ -610,13 +623,22 @@ impl Core {
                             FEATURE_WORKTREE_ADD.into(),
                             FEATURE_AGENT_REPORT_V1.into(),
                             FEATURE_QUEUE_V1.into(),
+                            FEATURE_MESSAGING_V1.into(),
                         ],
                     },
                 );
                 self.send_state(id);
             }
             Cmd::Tick => {
-                let out = self.agents.tick(now_ms());
+                let now = now_ms();
+                self.messaging.expire(now);
+                for session in self.messaging.failures() {
+                    if self.session_running(session) {
+                        let events = self.agents.delivery_failed(session, now);
+                        self.broadcast_agent_msgs(events);
+                    }
+                }
+                let out = self.agents.tick(now);
                 self.broadcast_agent_msgs(out);
             }
             Cmd::UnknownRequest(id) => {
@@ -637,6 +659,15 @@ impl Core {
     fn on_client(&mut self, id: ClientId, msg: ClientMsg) {
         if !self.clients.contains_key(&id) {
             return;
+        }
+        if self.messaging.is_adapter(id) && !matches!(msg, ClientMsg::Messaging(_)) {
+            return self.deliver(
+                id,
+                err(
+                    ErrorCode::BadRequest,
+                    "adapter connection is messaging only",
+                ),
+            );
         }
         match msg {
             ClientMsg::Hello { .. } => {
@@ -705,6 +736,50 @@ impl Core {
                 state,
                 message,
             } => self.agent_report(id, session, &kind, state, message.as_deref()),
+            ClientMsg::Messaging(action) => {
+                if let MessageAction::Bind { session } = &action
+                    && !self.session_running(*session)
+                {
+                    return self.deliver(
+                        id,
+                        err(
+                            ErrorCode::BadRequest,
+                            "messaging requires a running session",
+                        ),
+                    );
+                }
+                let mut root = None;
+                if let MessageAction::Bind { session } = &action {
+                    for agent in self
+                        .agents
+                        .agents()
+                        .iter()
+                        .filter(|a| a.session == *session && a.parent.is_none())
+                    {
+                        if root.replace((*session, agent.id)).is_some() {
+                            return self.deliver(
+                                id,
+                                err(ErrorCode::BadRequest, "ambiguous agent session"),
+                            );
+                        }
+                    }
+                }
+                let response = self.messaging.handle(id, action, now_ms(), |sid| {
+                    self.sessions.get(&sid)?.info.group.clone()
+                });
+                if response.is_ok()
+                    && let Some((session, agent)) = root
+                {
+                    self.messaging.observe(session, agent);
+                }
+                self.deliver(
+                    id,
+                    match response {
+                        Ok(result) => HostMsg::Messaging(result),
+                        Err(reason) => err(ErrorCode::BadRequest, reason),
+                    },
+                );
+            }
             ClientMsg::Queue { parent, action } => self.queue_request(id, parent, action),
         }
     }
@@ -721,7 +796,7 @@ impl Core {
                 if self.shutdown_deadline.is_some() {
                     return self.deliver(client, err(ErrorCode::Internal, "host is shutting down"));
                 }
-                if !self.queue_parent_runs(parent) {
+                if !self.session_running(parent) {
                     return self.deliver(client, bad("the parent session is not running"));
                 }
                 if self.queues.contains_key(&parent) {
@@ -764,7 +839,7 @@ impl Core {
         self.deliver(client, status);
     }
 
-    fn queue_parent_runs(&self, parent: SessionId) -> bool {
+    fn session_running(&self, parent: SessionId) -> bool {
         self.sessions
             .get(&parent)
             .is_some_and(|s| s.info.state == SessionState::Running && !s.kill_requested)
@@ -772,7 +847,7 @@ impl Core {
 
     /// Fills the free job slots of `parent`'s queue.
     fn queue_pump(&mut self, parent: SessionId) {
-        while self.shutdown_deadline.is_none() && self.queue_parent_runs(parent) {
+        while self.shutdown_deadline.is_none() && self.session_running(parent) {
             let Some((index, mut spec)) = self
                 .queues
                 .get_mut(&parent)
@@ -1038,6 +1113,9 @@ impl Core {
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
+        if s.info.group.as_ref() != Some(&group) {
+            self.messaging.exited(id);
+        }
         s.info.group = Some(group);
         s.info.name = name;
         s.info.parent = parent;
@@ -1378,6 +1456,7 @@ impl Core {
         if !s.is_active() {
             return;
         }
+        self.messaging.exited(id);
         s.kill_requested = true;
         if let Some(io) = &s.io {
             kill_in_background(io.handle.clone());
@@ -1638,6 +1717,7 @@ impl Core {
         s.finished_at = Some(Instant::now());
         self.dirty = true;
         self.broadcast(HostMsg::SessionState { session: id, state });
+        self.messaging.exited(id);
         let out = self.agents.on_exit(id, code, killed, now_ms());
         self.broadcast_agent_msgs(out);
         // Requests still queued cannot run any more: answer them.

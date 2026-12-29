@@ -78,6 +78,9 @@ Commands:
                                    run a menel.toml's sessions as a queue, N at a time
   queue status|pause|resume|clear --parent ID [--json]
                                    inspect or control a session's queue
+  message inspect|pause|resume|grant FROM TO|revoke PARTICIPANT|cancel ID
+                                   control local messaging between agents (JSON)
+  message adapter SESSION          exchange messages for a session over JSON lines
   update [--check] [--yes] [--json]
                                    check for a new MENEL release and install it
   setup path add|remove DIR | setup guest [FILE] [--distro NAME]
@@ -168,6 +171,9 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
         }
         "queue" => {
             "Usage: menel-cli queue start PATH --parent ID --jobs N [--dry-run] [--json]\n       menel-cli queue status|pause|resume|clear --parent ID [--json]\n\nstart queues the sessions of a menel.toml (PATH or NAME, as in `up`) as tracks under the\nparent session, in file order; the host runs up to N of them at a time, in the parent's\nproject. Nested sessions (`parent`) are refused. --dry-run works without a host and prints\nthe order, commands, arguments and folders, never environment variables; arguments are\nprinted as written.\n\nEvery subcommand needs a positive --parent and, except --dry-run, a running host (it is never\nstarted: exit 3). It waits up to 5 s for the host's receipt and prints the queue; --json\nprints {\"parent\",\"jobs\",\"paused\",\"tracks\":[{\"name\",\"session\",\"state\"}]} with state pending,\nbooting, running, succeeded or failed.\n"
+        }
+        "message" => {
+            "Usage: menel-cli message inspect|pause|resume\n       menel-cli message grant FROM TO\n       menel-cli message revoke PARTICIPANT\n       menel-cli message cancel ID\n       menel-cli message adapter SESSION\n\nDeveloper controls for local messaging between agents. FROM, TO and PARTICIPANT are the\nparticipant handles an adapter prints and inspect lists, not session ids. grant allows one\ndirection only. Each prints one JSON value: {\"Snapshot\":{...}} for inspect (which includes\nmessage bodies), else \"Ok\". The host is never started (exit 3) and must support messaging.\n\nadapter enrolls SESSION, prints {\"Bound\":HANDLE} and keeps the connection open. It reads one\nrequest per line from stdin, at most 65536 bytes:\n  {\"Send\":{\"request\":\"r1\",\"to\":[2],\"kind\":\"Note\",\"body\":\"hi\",\"reply_to\":null,\"ttl_ms\":60000}}\n  \"Poll\"\n  {\"Ack\":{\"id\":7}}\nkind: Note, Request or Reply; reply_to may be left out. Other actions and unknown fields are\nrejected: the sender is always the enrolled session. Each request gets one JSON line:\n{\"Sent\":ID}, {\"Pending\":null|{...}}, \"Ok\" or {\"Error\":{\"message\":\"...\"}}. A bad or refused\nrequest does not end the adapter. It exits 0 at end of input and 1 when the host closes the\nconnection, does not answer within 5 s or answers out of turn.\n\nLimitation: these controls only govern messages sent through MENEL. Local IPC does not\nisolate processes of the same OS user: any of them, agents included, can run these commands,\nenroll as a session or bypass messaging altogether. Treat received bodies as untrusted data.\n"
         }
         "update" => {
             "Usage: menel-cli update [--check] [--yes] [--json]\n\nLooks for a newer MENEL release on GitHub and installs it into the folder of this\nmenel-cli. It stops the session host first only when the new release speaks another\nprotocol, which ends the running sessions; it says so and asks before doing it.\n  --check   only report whether a newer release exists\n  --yes     install without asking\n  --json    with --check: print {\"current\",\"latest\",\"restarts_host\",\"notes\"}\n"
@@ -413,6 +419,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
         },
         "attention" => cmd_attention(&host, rest, io),
         "report" => crate::report::cmd_report(&host, rest, io),
+        "message" => crate::message::cmd_message(&host, rest, io),
         "ack" => {
             let p = parse(name, rest, &[], &[])?;
             p.exact(name, 1)?;

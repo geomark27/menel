@@ -29,6 +29,7 @@ mod keys;
 mod layout;
 mod layout_store;
 mod links;
+mod messaging;
 mod open_pane;
 mod palette;
 mod queue;

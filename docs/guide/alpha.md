@@ -156,6 +156,11 @@ next invocation. Check the preview before repeating a workspace with one-shot co
 The limit applies only to this CLI call. Opening the workspace in the UI still uses the
 normal launch behaviour.
 
+### Exchange messages between agents
+
+Open **Agent messages** from Ctrl+Shift+P to review delivery. See
+[local agent messaging](agent-messaging.md) for adapter setup and permissions.
+
 ### Run a queue of child sessions
 
 Use a queue when commands should start as slots become available. The host must be

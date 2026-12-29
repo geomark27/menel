@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
 use menel_ipc::msg::{
-    AttentionId, ClientMsg, FEATURE_ADOPT, FEATURE_QUEUE_V1, HostMsg, QueueAction, SessionId,
-    SessionInfo, Size,
+    AttentionId, ClientMsg, FEATURE_ADOPT, FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1, HostMsg,
+    MessageResult, QueueAction, SessionId, SessionInfo, Size,
 };
 use menel_render::{Rect, Renderer};
 use menel_update::{Applied, Progress, Release, UpdateError};
@@ -768,6 +768,7 @@ impl App {
         let mut out = Vec::new();
         let mut closed = false;
         let mut got_list = false;
+        let mut messages = None;
         let mut queue_status = None;
         if let Some(c) = &self.client {
             while let Some(r) = c.try_recv() {
@@ -787,7 +788,14 @@ impl App {
                             let name = self.state.sessions.get(parent).map(|s| &*s.info.name);
                             queue_status = Some(queue::banner(*parent, name, *paused, tracks));
                         }
-                        out.extend(self.state.apply_at(m, at));
+                        match m {
+                            HostMsg::Messaging(MessageResult::Snapshot(snapshot)) => {
+                                messages = Some(snapshot)
+                            }
+                            HostMsg::Messaging(MessageResult::Ok) => out
+                                .push(ClientMsg::Messaging(menel_ipc::msg::MessageAction::Inspect)),
+                            other => out.extend(self.state.apply_at(other, at)),
+                        }
                     }
                     Recv::Closed => {
                         closed = true;
@@ -797,7 +805,17 @@ impl App {
                 }
             }
         }
+        if !closed
+            && self.palette.is_none()
+            && let Some(snapshot) = messages
+        {
+            self.palette = Some(Palette::new(crate::messaging::entries(snapshot)));
+            self.cancel_held();
+        }
         if closed {
+            if self.palette.as_ref().is_some_and(Palette::is_messaging) {
+                self.palette = None;
+            }
             self.client = None;
             self.forgets.clear();
             self.lost_noticed = false;
@@ -1325,6 +1343,12 @@ impl App {
 
     // ----- command palette -------------------------------------------------------------------
 
+    fn messaging_available(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.features().iter().any(|f| f == FEATURE_MESSAGING_V1))
+    }
+
     fn queue_available(&self) -> bool {
         self.queue_enabled && matches!(self.state.host, crate::view::vm::HostStatus::Connected)
     }
@@ -1350,6 +1374,9 @@ impl App {
             let lost = self.state.restart_lost().len();
             if lost > 0 {
                 entries.insert(0, palette::restart_lost_entry(lost));
+            }
+            if self.messaging_available() {
+                entries.push(crate::messaging::inspect());
             }
             if self.queue_available()
                 && let Some(id) = self.state.focused
@@ -1470,6 +1497,14 @@ impl App {
                 let msgs = self.state.restart_lost();
                 self.banner(restarting_banner(msgs.len()));
                 self.send(msgs);
+            }
+            Action::CopyMessage(text) => self.copy_text(text, None),
+            Action::Messaging(action) => {
+                if self.messaging_available() {
+                    self.send(vec![ClientMsg::Messaging(action)]);
+                } else {
+                    self.banner("Agent messaging unavailable".into());
+                }
             }
             Action::Queue { parent, command } => {
                 // The connection may have changed while the palette was open.

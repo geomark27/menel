@@ -620,6 +620,7 @@ impl State {
             // Only `menel-cli screen` asks for it.
             HostMsg::ScreenText { .. }
             | HostMsg::AgentReportAccepted { .. }
+            | HostMsg::Messaging(_)
             | HostMsg::QueueStatus { .. } => {}
             HostMsg::SessionRenamed { session, name } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
