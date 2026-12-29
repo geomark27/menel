@@ -60,10 +60,15 @@ product it becomes:
 
 ## Proposed workflow
 
-[Constellation (ADR-0026)](../adr/0026-native-orchestration.md) lets developers describe
-a goal once and reuse their preferred workflow across agents. MENEL coordinates visible
-child sessions, isolated worktrees and a single integration review. Developers can disable
-orchestration globally or per workspace.
+Developers set goals, choose providers and decide what may run. Existing agents plan,
+implement and review. MENEL supplies the local infrastructure to coordinate them and
+shows what is running, what needs attention and how to intervene.
+
+[Agent messaging](../adr/0029-agent-messaging.md) lets developers connect selected
+agents independently of scheduling. [Constellation](../adr/0026-native-orchestration.md)
+adds optional coordination of visible sessions, isolated worktrees and a single
+integration review. Developers can pause scheduling, revoke routes or take over
+without losing work. They can disable orchestration globally or per workspace.
 
 ## Non-goals (for now)
 
