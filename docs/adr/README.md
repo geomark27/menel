@@ -31,9 +31,10 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0023](0023-agent-runs.md) | Agent runs: `run`, `wait`, `screen`, launch templates, run worktrees | Accepted | M5 |
 | [0024](0024-appearance-themes.md) | Appearance: themes as data, chosen from Settings (amends 0009, 0019) | Proposed | Visual roadmap |
 | [0025](0025-folder-picker.md) | Folder picker for Windows and WSL paths; sessions as cards in the workspace form (amends 0015, 0017) | Accepted | Projects from the UI |
-| [0026](0026-native-orchestration.md) | Native, optional multi-agent orchestration (Constellation) | Proposed | M5 (P1–P3) |
+| [0026](0026-native-orchestration.md) | Native, optional multi-agent orchestration (Constellation) | Proposed | M5 (C0–C7) |
 | [0027](0027-agent-reports.md) | Local agent status reports | Proposed | M5 (P3) |
 | [0028](0028-host-queue.md) | A bounded queue of child sessions | Proposed | M5 |
+| [0029](0029-agent-messaging.md) | Local messaging between agents under developer control | Proposed | M5 (C0) |
 
 ## Template
 

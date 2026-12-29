@@ -35,24 +35,31 @@ for parallel tasks so the owner can follow each runner and agent.
 | P2 | Insights and costs | Show per-session resource usage and distinguish reported costs, estimates and missing data. |
 | P3 | Open protocol and extensions | Let a third-party agent report state and attention requests through a versioned interface. |
 
-### Constellation across priorities
+### Constellation foundations
 
-[ADR-0026](adr/0026-native-orchestration.md) proposes native orchestration independent of
-the agent provider. Use P0 as a manual trial. Keep its exit criteria unchanged.
-
-- **P1:** Connect Attention Center, Mission Control and smart workspaces through a saved
-  parent task with visible child sessions, limited concurrency and an off switch.
-- **P2:** Add isolated worktrees, recovery, resource reporting and an ordered integration
-  queue with owner-controlled merges and one final validation.
-- **P3:** Publish the adapter contract and verify interoperability across providers.
+P0 exercised the parent and track workflow manually. P1 added visible sessions and
+attention controls. P2 added worktree inspection, session recovery and resource insights.
+P3 added [explicit agent reports](adr/0027-agent-reports.md). The subsequent
+[host queue](adr/0028-host-queue.md) runs a flat list of child sessions with bounded
+concurrency. It survives UI disconnects and loses its state on host restart.
+See [Run a queue](guide/alpha.md#run-a-queue-of-child-sessions).
 
 ### Constellation after P3
 
-[Host queues](adr/0028-host-queue.md) run independent child sessions from an explicitly
-started flat workspace. Verify bounded concurrency, client reconnection, manual pause,
-failure handling and resumption with the [queue guide](guide/alpha.md#run-a-queue-of-child-sessions).
-Automatic worktree preparation, dependency ordering and recovery across host restarts
-remain open.
+All eight stages are proposed. [ADR-0026](adr/0026-native-orchestration.md#delivery-and-acceptance)
+defines their acceptance scenarios. Developers can use messaging independently and
+retain control over launches, permissions, integration and publication.
+
+| Stage | Planned capability |
+| --- | --- |
+| [C0](adr/0029-agent-messaging.md) | Direct and group messages with explicit permissions, receipts and replies |
+| C1 | Parent branch and isolated worktrees for visible child sessions |
+| C2 | Dependency scheduling based on verified prerequisites |
+| C3 | Durable task state and supervised recovery after host restart |
+| C4 | Provider and model selection within resource and cost limits |
+| C5 | Developer-led integration and one validated handoff |
+| C6 | Unified view of progress, communication and intervention controls |
+| C7 | Optional provider-neutral orchestration from a goal or saved plan |
 
 ### P0 integration
 
