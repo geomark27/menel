@@ -532,6 +532,13 @@ impl Detector {
         (self.ids.agent, self.ids.attention)
     }
 
+    /// Reserve an ID for a host alert without changing any detected agent's state.
+    pub fn reserve_attention_id(&mut self) -> AttentionId {
+        let id = AttentionId(self.ids.attention);
+        self.ids.attention += 1;
+        id
+    }
+
     /// Whether the session currently has a tracked agent.
     pub fn has_agents(&self, session: SessionId) -> bool {
         self.sessions

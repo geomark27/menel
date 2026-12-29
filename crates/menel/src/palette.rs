@@ -28,6 +28,8 @@ pub enum Action {
         name: Option<String>,
         group: Option<String>,
     },
+    Messaging(menel_ipc::msg::MessageAction),
+    CopyMessage(String),
     ReloadConfig,
     CheckUpdates,
     InstallUpdate,
@@ -482,6 +484,13 @@ impl Palette {
             mode: Mode::Mission(sessions),
             ..Self::new(Vec::new())
         }
+    }
+
+    pub fn is_messaging(&self) -> bool {
+        matches!(
+            self.entries.first().map(|e| &e.what),
+            Some(EntryKind::Run(Action::Messaging(_)))
+        )
     }
 
     pub fn is_mission(&self) -> bool {

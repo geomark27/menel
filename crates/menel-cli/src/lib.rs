@@ -12,6 +12,7 @@ pub mod client;
 pub mod commands;
 pub mod format;
 mod insights;
+mod message;
 mod queue;
 mod report;
 mod setup;

@@ -46,7 +46,7 @@ See [Run a queue](guide/alpha.md#run-a-queue-of-child-sessions).
 
 ### Constellation after P3
 
-All eight stages are proposed. [ADR-0026](adr/0026-native-orchestration.md#delivery-and-acceptance)
+C0 has a [local messaging implementation](guide/agent-messaging.md) in validation. C1–C7 remain proposed. [ADR-0026](adr/0026-native-orchestration.md#delivery-and-acceptance)
 defines their acceptance scenarios. Developers can use messaging independently and
 retain control over launches, permissions, integration and publication.
 

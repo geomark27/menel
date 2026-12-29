@@ -287,6 +287,26 @@ impl Agents {
         }
     }
 
+    pub fn delivery_failed(&mut self, session: SessionId, now: u64) -> Vec<HostMsg> {
+        const TEXT: &str = "Message delivery failed. Inspect agent messages.";
+        if self
+            .attention
+            .values()
+            .any(|a| a.session == session && a.agent.is_none() && a.text == TEXT)
+        {
+            return Vec::new();
+        }
+        let item = AttentionItem {
+            id: self.detector.reserve_attention_id(),
+            kind: menel_ipc::msg::AttentionKind::Failed,
+            session,
+            agent: None,
+            text: TEXT.into(),
+            ts_ms: now,
+        };
+        self.apply(vec![DetectorEvent::Attention(item)])
+    }
+
     /// A client raised a notification (for example an agent hook running `menel-cli notify`).
     /// With a session it counts as a notification signal for that session's agents, the
     /// strongest waiting hint; without one there is nothing to attach it to.
@@ -496,6 +516,19 @@ mod tests {
             !out.iter()
                 .any(|m| matches!(m, HostMsg::AttentionResolved { .. }))
         );
+    }
+
+    #[test]
+    fn delivery_alert_needs_no_detector_and_deduplicates_until_ack() {
+        let mut agents = Agents::with_templates(Vec::new(), 1, 1);
+        let first = agents.delivery_failed(S, 1);
+        let HostMsg::Attention(item) = &first[0] else {
+            panic!()
+        };
+        assert!(agents.delivery_failed(S, 2).is_empty());
+        agents.on_ack(item.id);
+        assert!(!agents.delivery_failed(S, 3).is_empty());
+        assert!(agents.agents().is_empty());
     }
 
     #[test]

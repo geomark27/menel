@@ -18,10 +18,11 @@ use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
 use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1, FEATURE_GIT, FEATURE_QUEUE_V1,
-    FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, PROTOCOL_VERSION, ProjectColor,
-    QueueAction, QueueState, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec,
-    SessionState, Size,
+    ClientMsg, Envelope, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1, FEATURE_GIT,
+    FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1, FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD,
+    HostMsg, MessageAction, MessageKind, MessageOutcome, MessageResult, MessageSnapshot,
+    PROTOCOL_VERSION, ProjectColor, QueueAction, QueueState, SeqCheck, SessionId, SessionInfo,
+    SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -316,7 +317,8 @@ fn hello_and_version_mismatch() {
                     FEATURE_SCREEN,
                     FEATURE_WORKTREE_ADD,
                     FEATURE_AGENT_REPORT_V1,
-                    FEATURE_QUEUE_V1
+                    FEATURE_QUEUE_V1,
+                    FEATURE_MESSAGING_V1
                 ]
             );
             assert_eq!(host_pid, std::process::id());
@@ -2378,4 +2380,188 @@ fn a_lost_session_restarts_with_the_launch_kept_in_state() {
     assert!(matches!(&seen[0], HostMsg::SessionCreated(i) if i.name == "kept"));
     c.send(ClientMsg::Restart { session: old.id });
     assert_eq!(expect_error(&mut c), ErrorCode::BadRequest);
+}
+
+fn messaging(c: &mut Client, action: MessageAction) -> Result<MessageResult, String> {
+    c.send(ClientMsg::Messaging(action));
+    c.expect(|m| match m {
+        HostMsg::Messaging(result) => Some(Ok(result.clone())),
+        HostMsg::Error { message, .. } => Some(Err(message.clone())),
+        _ => None,
+    })
+}
+
+fn bind(c: &mut Client, session: SessionId) -> u64 {
+    match messaging(c, MessageAction::Bind { session }) {
+        Ok(MessageResult::Bound(handle)) => handle,
+        other => panic!("bind failed: {other:?}"),
+    }
+}
+
+fn send(
+    c: &mut Client,
+    request: &str,
+    to: u64,
+    kind: MessageKind,
+    reply_to: Option<u64>,
+) -> Result<u64, String> {
+    let action = MessageAction::Send {
+        request: request.into(),
+        to: vec![to],
+        kind,
+        body: request.into(),
+        reply_to,
+        ttl_ms: 120_000,
+    };
+    messaging(c, action).map(|r| match r {
+        MessageResult::Sent(id) => id,
+        other => panic!("unexpected send result: {other:?}"),
+    })
+}
+
+fn poll(c: &mut Client) -> Option<Envelope> {
+    match messaging(c, MessageAction::Poll) {
+        Ok(MessageResult::Pending(envelope)) => envelope,
+        other => panic!("poll failed: {other:?}"),
+    }
+}
+
+fn inspect(c: &mut Client) -> MessageSnapshot {
+    match messaging(c, MessageAction::Inspect) {
+        Ok(MessageResult::Snapshot(snapshot)) => snapshot,
+        other => panic!("inspect failed: {other:?}"),
+    }
+}
+
+/// Two live shell sessions, one bound adapter connection each and routes both ways.
+struct Pair {
+    a: Client,
+    b: Client,
+    dev: Client,
+    sessions: [SessionId; 2],
+    handles: [u64; 2],
+    host: Host,
+}
+
+fn messaging_pair(tag: &str) -> Pair {
+    let host = Host::start(tag);
+    let mut dev = host.client("dev");
+    let sessions = [dev.spawn_shell("one").id, dev.spawn_shell("two").id];
+    let (mut a, mut b) = (host.client("a"), host.client("b"));
+    let handles = [bind(&mut a, sessions[0]), bind(&mut b, sessions[1])];
+    for (from, to) in [(handles[0], handles[1]), (handles[1], handles[0])] {
+        let granted = messaging(&mut dev, MessageAction::Grant { from, to });
+        assert_eq!(granted, Ok(MessageResult::Ok));
+    }
+    Pair {
+        a,
+        b,
+        dev,
+        sessions,
+        handles,
+        host,
+    }
+}
+
+#[test]
+fn messaging_request_and_reply_survive_a_ui_reconnect_without_duplicates() {
+    // `host` is bound first in these patterns so that it is dropped after its clients.
+    let Pair {
+        host,
+        mut a,
+        mut b,
+        dev,
+        handles: [ha, hb],
+        ..
+    } = messaging_pair("msg-reply");
+    let id = send(&mut a, "ask", hb, MessageKind::Request, None).unwrap();
+    let got = poll(&mut b).unwrap();
+    assert_eq!((got.id, got.from), (id, ha));
+    let ack = messaging(&mut b, MessageAction::Ack { id });
+    assert_eq!(ack, Ok(MessageResult::Ok));
+    let reply = send(&mut b, "answer", ha, MessageKind::Reply, Some(id)).unwrap();
+    let got = poll(&mut a).unwrap();
+    assert_eq!((got.id, got.reply_to), (reply, Some(id)));
+    let ack = messaging(&mut a, MessageAction::Ack { id: reply });
+    assert_eq!(ack, Ok(MessageResult::Ok));
+
+    drop(dev);
+    let mut dev = host.client("dev-again");
+    assert_eq!(
+        send(&mut a, "ask", hb, MessageKind::Request, None),
+        Ok(id),
+        "a retry returns the original message"
+    );
+    assert_eq!(poll(&mut b), None);
+    let history: Vec<_> = inspect(&mut dev)
+        .history
+        .iter()
+        .map(|e| (e.id, e.deliveries[0].outcome))
+        .collect();
+    assert_eq!(
+        history,
+        [
+            (id, MessageOutcome::Replied),
+            (reply, MessageOutcome::Delivered)
+        ]
+    );
+}
+
+#[test]
+fn messaging_revocation_and_session_exit_invalidate_participants() {
+    let Pair {
+        host,
+        mut a,
+        mut b,
+        mut dev,
+        sessions: [sa, sb],
+        handles: [ha, hb],
+    } = messaging_pair("msg-revoke");
+    let revoke = MessageAction::Revoke { participant: hb };
+    assert_eq!(messaging(&mut dev, revoke), Ok(MessageResult::Ok));
+    assert!(send(&mut a, "to-revoked", hb, MessageKind::Note, None).is_err());
+    assert!(send(&mut b, "from-revoked", ha, MessageKind::Note, None).is_err());
+
+    let mut again = host.client("b-again");
+    let fresh = bind(&mut again, sb);
+    assert_ne!(fresh, hb);
+    assert!(
+        send(&mut a, "no-grant", fresh, MessageKind::Note, None).is_err(),
+        "a new binding inherits no route"
+    );
+
+    kill_and_forget_keep(&mut dev, sa);
+    assert_eq!(inspect(&mut dev).participants, [(fresh, sb)]);
+    let stale = MessageAction::Grant {
+        from: ha,
+        to: fresh,
+    };
+    assert!(messaging(&mut dev, stale).is_err());
+    let mut late = host.client("late");
+    assert!(messaging(&mut late, MessageAction::Bind { session: sa }).is_err());
+}
+
+#[test]
+fn messaging_revoked_connection_gets_no_developer_rights() {
+    // `a` stays connected, otherwise `ha` would be gone before `b` tries to revoke it.
+    let Pair {
+        host: _host,
+        a: _a,
+        mut b,
+        mut dev,
+        handles: [ha, hb],
+        ..
+    } = messaging_pair("msg-demoted");
+    let revoke = MessageAction::Revoke { participant: hb };
+    assert_eq!(messaging(&mut dev, revoke), Ok(MessageResult::Ok));
+    for action in [
+        MessageAction::Inspect,
+        MessageAction::Pause,
+        MessageAction::Revoke { participant: ha },
+    ] {
+        assert!(
+            messaging(&mut b, action.clone()).is_err(),
+            "revoked connection ran {action:?}"
+        );
+    }
 }
