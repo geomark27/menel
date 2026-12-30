@@ -23,8 +23,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use menel_ipc::msg::{
-    ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size, TrackRule,
-    WSL_LOGIN_SHELL, validate_dependencies,
+    Alternative, LimitMode, ProjectColor, QueueLimits, ResourcePlan, SessionId, SessionInfo,
+    SessionKind, SessionSpec, SessionState, Size, TrackAssignment, TrackRule, WSL_LOGIN_SHELL,
+    validate_dependencies, validate_resources,
 };
 use serde::Deserialize;
 
@@ -94,6 +95,27 @@ struct RawFile {
     service: Option<toml::Value>,
     attention: Option<toml::Value>,
     agent_template: Option<toml::Value>,
+    queue: Option<RawQueue>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQueue {
+    memory_mb: Option<u32>,
+    cpu_cores: Option<f64>,
+    spend_usd: Option<f64>,
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAlternative {
+    name: String,
+    provider: String,
+    model: String,
+    command: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +149,9 @@ struct RawSession {
     budget: Option<toml::Value>,
     depends_on: Option<Vec<String>>,
     check: Option<Vec<String>>,
+    provider: Option<String>,
+    model: Option<String>,
+    alternative: Option<Vec<RawAlternative>>,
 }
 
 // ----- public model --------------------------------------------------------------------------
@@ -159,6 +184,9 @@ pub struct Workspace {
     sessions: Vec<SessionDef>,
     /// One per session, in file order; all empty unless read by [`Workspace::load_queue`].
     rules: Vec<TrackRule>,
+    /// Queue limits and one assignment per session in file order; defaults unless read by
+    /// [`Workspace::load_queue`].
+    resources: ResourcePlan,
 }
 
 /// A declared session resolved to what the host needs.
@@ -248,13 +276,15 @@ impl Workspace {
     }
 
     /// Reads and validates the file at `path`. Returns the workspace and warnings (keys that are
-    /// accepted but only implemented in M5). Rejects `depends_on` and `check`, so that only a
-    /// queue, which honours them, can start such a file.
+    /// accepted but only implemented in M5). Rejects `depends_on`, `check`, `[queue]`, `provider`,
+    /// `model` and `alternative`, so that only a queue, which honours them, can start such a file.
     pub fn load(path: &Path) -> Result<(Workspace, Vec<String>), WorkspaceError> {
         Self::parse(&read(path)?, path, &parent_dir(path))
     }
 
-    /// [`Workspace::load`] for queues: also accepts and validates `depends_on` and `check`.
+    /// [`Workspace::load`] for queues: also accepts and validates `depends_on`, `check`, the
+    /// `[queue]` limits (`memory_mb`, `cpu_cores`, `spend_usd`, `mode`), and `provider`, `model`
+    /// and `alternative` of each session.
     pub fn load_queue(path: &Path) -> Result<(Self, Vec<String>), WorkspaceError> {
         Self::parse_with(&read(path)?, path, &parent_dir(path), true)
     }
@@ -263,6 +293,11 @@ impl Workspace {
     /// `parent`.
     pub fn queue_rules(&self) -> Vec<TrackRule> {
         self.rules.clone()
+    }
+
+    /// Queue limits and the assignment of each session, in file order.
+    pub fn queue_resources(&self) -> ResourcePlan {
+        self.resources.clone()
     }
 
     fn parse(
@@ -287,6 +322,11 @@ impl Workspace {
             path: path.to_path_buf(),
             msg: e.to_string(),
         })?;
+        if !queue && raw.queue.is_some() {
+            return Err(invalid(
+                "the `[queue]` table is only accepted by `queue`".into(),
+            ));
+        }
         let mut warnings = Vec::new();
         let mut m5 = |key: String, present: bool| {
             if present {
@@ -329,6 +369,7 @@ impl Workspace {
         }
         let mut sessions: Vec<SessionDef> = Vec::new();
         let mut rules = Vec::new();
+        let mut tracks = Vec::new();
         for s in raw.session {
             if !valid_name(&s.name) {
                 return Err(invalid(format!(
@@ -367,6 +408,35 @@ impl Workspace {
             if s.check.as_ref().is_some_and(Vec::is_empty) {
                 return Err(invalid(format!("session `{}`: `check` is empty", s.name)));
             }
+            let queue_only = [
+                ("provider", s.provider.is_some()),
+                ("model", s.model.is_some()),
+                ("alternative", s.alternative.is_some()),
+            ];
+            if !queue && let Some((key, _)) = queue_only.iter().find(|(_, present)| *present) {
+                return Err(invalid(format!(
+                    "session `{}`: `{key}` is only accepted by `queue`",
+                    s.name
+                )));
+            }
+            let alternatives = s
+                .alternative
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| alternative(&s.name, a))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(invalid)?;
+            if !alternatives.is_empty() && command.is_none() {
+                return Err(invalid(format!(
+                    "session `{}`: alternatives need a `command` or `agent`",
+                    s.name
+                )));
+            }
+            tracks.push(TrackAssignment {
+                provider: s.provider,
+                model: s.model,
+                alternatives,
+            });
             rules.push(TrackRule {
                 depends_on: s.depends_on.unwrap_or_default(),
                 check: s.check.unwrap_or_default(),
@@ -381,9 +451,14 @@ impl Workspace {
             });
         }
         check_parents(&sessions).map_err(invalid)?;
+        let resources = ResourcePlan {
+            limits: queue_limits(raw.queue.unwrap_or_default()).map_err(invalid)?,
+            tracks,
+        };
         if queue {
             let names: Vec<String> = sessions.iter().map(|s| s.name.clone()).collect();
             validate_dependencies(&names, &rules).map_err(invalid)?;
+            validate_resources(&names, &resources).map_err(invalid)?;
         }
         Ok((
             Workspace {
@@ -393,6 +468,7 @@ impl Workspace {
                 color,
                 sessions,
                 rules,
+                resources,
             },
             warnings,
         ))
@@ -483,6 +559,71 @@ fn read(path: &Path) -> Result<String, WorkspaceError> {
     std::fs::read_to_string(path).map_err(|e| WorkspaceError::Io {
         path: path.to_path_buf(),
         msg: e.to_string(),
+    })
+}
+
+/// `[queue]` as limits in the units of the host: MiB, millicores and micro-dollars.
+fn queue_limits(raw: RawQueue) -> Result<QueueLimits, String> {
+    let mode = match raw.mode.as_deref() {
+        None | Some("pause") => LimitMode::Pause,
+        Some("warn") => LimitMode::Warn,
+        Some("enforce") => LimitMode::Enforce,
+        Some(other) => {
+            return Err(format!(
+                "`queue.mode` `{other}` must be one of pause, warn, enforce"
+            ));
+        }
+    };
+    Ok(QueueLimits {
+        memory_mb: raw.memory_mb,
+        cpu_millicores: raw
+            .cpu_cores
+            .map(|v| scaled("queue.cpu_cores", v, 1000.0, 1024.0))
+            .transpose()?
+            .map(|v| v as u32),
+        spend_micros: raw
+            .spend_usd
+            .map(|v| scaled("queue.spend_usd", v, 1_000_000.0, 1_000_000.0))
+            .transpose()?
+            .map(|v| v as u64),
+        mode,
+    })
+}
+
+/// `value * scale`, rounded to the nearest unit. Rejects values that are not finite, not above
+/// zero, above `max` (in the unit of `value`), or that round to 0.
+fn scaled(key: &str, value: f64, scale: f64, max: f64) -> Result<f64, String> {
+    if !value.is_finite() || value <= 0.0 || value > max {
+        return Err(format!("`{key}` must be above 0 and at most {max}"));
+    }
+    let units = (value * scale).round();
+    if units < 1.0 {
+        return Err(format!("`{key}` is too small: it rounds to 0"));
+    }
+    Ok(units)
+}
+
+fn alternative(session: &str, raw: RawAlternative) -> Result<Alternative, String> {
+    let RawAlternative {
+        name,
+        provider,
+        model,
+        mut command,
+        env,
+    } = raw;
+    if command.first().is_none_or(String::is_empty) {
+        return Err(format!(
+            "session `{session}`: alternative `{name}` needs a non-empty `command`"
+        ));
+    }
+    let program = command.remove(0);
+    Ok(Alternative {
+        name,
+        provider,
+        model,
+        program,
+        args: command,
+        env: env.into_iter().collect(),
     })
 }
 
@@ -745,6 +886,166 @@ mod queue_tests {
                 .unwrap_err()
                 .contains("unknown dependency")
         );
+    }
+
+    fn plan(text: &str) -> Result<ResourcePlan, String> {
+        parse(text, true).map(|w| w.queue_resources())
+    }
+
+    fn with_queue(keys: &str) -> String {
+        format!("[queue]\n{keys}\n[[session]]\nname = \"api\"\nprovider = \"p\"\nmodel = \"m\"\n")
+    }
+
+    #[test]
+    fn declared_limits_and_alternatives_become_the_plan() {
+        let text = "[queue]\nmemory_mb = 4096\ncpu_cores = 2.5\nspend_usd = 5\nmode = \"pause\"\n\
+                    [[session]]\nname = \"api\"\nprovider = \"anthropic\"\nmodel = \"sonnet\"\n\
+                    command = [\"claude\", \"--model\", \"sonnet\", \"Read TASK.md\"]\n\
+                    [[session.alternative]]\nname = \"codex\"\nprovider = \"openai\"\n\
+                    model = \"gpt-5\"\ncommand = [\"codex\", \"--model\", \"gpt-5\", \"Read TASK.md\"]\n\
+                    env = { CODEX_HOME = \"/tmp/x\" }\n";
+        let expected = ResourcePlan {
+            limits: QueueLimits {
+                memory_mb: Some(4096),
+                cpu_millicores: Some(2500),
+                spend_micros: Some(5_000_000),
+                mode: LimitMode::Pause,
+            },
+            tracks: vec![TrackAssignment {
+                provider: Some("anthropic".into()),
+                model: Some("sonnet".into()),
+                alternatives: vec![Alternative {
+                    name: "codex".into(),
+                    provider: "openai".into(),
+                    model: "gpt-5".into(),
+                    program: "codex".into(),
+                    args: vec!["--model".into(), "gpt-5".into(), "Read TASK.md".into()],
+                    env: vec![("CODEX_HOME".into(), "/tmp/x".into())],
+                }],
+            }],
+        };
+        assert_eq!(plan(text).unwrap(), expected);
+    }
+
+    #[test]
+    fn files_without_resources_give_an_empty_plan_per_session() {
+        let plan = plan("[[session]]\nname = \"a\"\n[[session]]\nname = \"b\"\n").unwrap();
+        assert!(plan.is_empty());
+        assert_eq!(plan.tracks.len(), 2);
+    }
+
+    #[test]
+    fn mode_is_pause_by_default_and_has_three_names() {
+        let mode = |keys: &str| plan(&with_queue(keys)).unwrap().limits.mode;
+        assert_eq!(mode(""), LimitMode::Pause);
+        assert_eq!(mode("mode = \"warn\""), LimitMode::Warn);
+        assert_eq!(mode("mode = \"enforce\""), LimitMode::Enforce);
+        let err = plan(&with_queue("mode = \"stop\"")).unwrap_err();
+        assert!(err.contains("pause, warn, enforce"), "{err}");
+    }
+
+    #[test]
+    fn cpu_cores_are_converted_and_checked() {
+        for v in ["nan", "inf", "-inf", "0", "-1", "1025", "0.0004"] {
+            let err = plan(&with_queue(&format!("cpu_cores = {v}"))).unwrap_err();
+            assert!(err.contains("queue.cpu_cores"), "{v}: {err}");
+        }
+        let limits = |v: &str| {
+            plan(&with_queue(&format!("cpu_cores = {v}")))
+                .unwrap()
+                .limits
+        };
+        assert_eq!(limits("1024").cpu_millicores, Some(1_024_000));
+        assert_eq!(limits("0.0006").cpu_millicores, Some(1));
+    }
+
+    #[test]
+    fn spend_is_converted_and_checked() {
+        for v in ["nan", "inf", "0", "-5", "1000001", "0.0000004"] {
+            let err = plan(&with_queue(&format!("spend_usd = {v}"))).unwrap_err();
+            assert!(err.contains("queue.spend_usd"), "{v}: {err}");
+        }
+        let limits = |v: &str| {
+            plan(&with_queue(&format!("spend_usd = {v}")))
+                .unwrap()
+                .limits
+        };
+        assert_eq!(limits("1000000").spend_micros, Some(1_000_000_000_000));
+        assert_eq!(limits("0.0000006").spend_micros, Some(1));
+    }
+
+    #[test]
+    fn memory_limit_must_be_positive() {
+        let err = plan(&with_queue("memory_mb = 0")).unwrap_err();
+        assert!(err.contains("greater than zero"), "{err}");
+    }
+
+    #[test]
+    fn alternatives_need_a_complete_command() {
+        let text = |command: &str| {
+            format!(
+                "[[session]]\nname = \"api\"\ncommand = [\"x\"]\n[[session.alternative]]\n\
+                 name = \"codex\"\nprovider = \"openai\"\nmodel = \"m\"\ncommand = {command}\n"
+            )
+        };
+        for command in ["[]", "[\"\", \"--x\"]"] {
+            let err = plan(&text(command)).unwrap_err();
+            assert!(
+                err.contains("api") && err.contains("codex"),
+                "{command}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn alternative_environment_keeps_key_order() {
+        let text = "[[session]]\nname = \"api\"\ncommand = [\"x\"]\nprovider = \"p\"\nmodel = \"m\"\n\
+                    [[session.alternative]]\n\
+                    name = \"codex\"\nprovider = \"openai\"\nmodel = \"m\"\ncommand = [\"codex\"]\n\
+                    env = { Z = \"1\", A = \"2\" }\n";
+        let alt = &plan(text).unwrap().tracks[0].alternatives[0];
+        assert_eq!(alt.program, "codex");
+        assert!(alt.args.is_empty());
+        assert_eq!(
+            alt.env,
+            vec![("A".to_string(), "2".to_string()), ("Z".into(), "1".into())]
+        );
+    }
+
+    #[test]
+    fn alternatives_need_a_declared_command_or_agent() {
+        let alternative = "[[session.alternative]]\nname = \"codex\"\nprovider = \"openai\"\n\
+                           model = \"m\"\ncommand = [\"codex\"]\n";
+        let bare = format!(
+            "[[session]]\nname = \"api\"\nprovider = \"anthropic\"\nmodel = \"s\"\n{alternative}"
+        );
+        let err = plan(&bare).unwrap_err();
+        assert!(err.contains("`command` or `agent`"), "{err}");
+        let agent = format!(
+            "[[session]]\nname = \"api\"\nagent = \"claude\"\nprovider = \"anthropic\"\nmodel = \"s\"\n{alternative}"
+        );
+        assert!(plan(&agent).is_ok());
+    }
+
+    #[test]
+    fn load_rejects_queue_keys_even_when_empty() {
+        let cases = [
+            "[queue]\n",
+            "[[session]]\nname = \"a\"\nprovider = \"x\"\n",
+            "[[session]]\nname = \"a\"\nmodel = \"m\"\n",
+            "[[session]]\nname = \"a\"\nalternative = []\n",
+        ];
+        for text in cases {
+            let err = parse(text, false).unwrap_err();
+            assert!(err.contains("only accepted by `queue`"), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn spend_limit_needs_a_provider() {
+        let text = "[queue]\nspend_usd = 5\n[[session]]\nname = \"api\"\ncommand = [\"x\"]\n";
+        let err = plan(text).unwrap_err();
+        assert!(err.contains("spend limit needs"), "{err}");
     }
 }
 

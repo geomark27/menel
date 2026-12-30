@@ -1,13 +1,15 @@
 //! `queue`: the tracks of a flat `menel.toml`, run by the host under a parent session.
 
 mod recovery;
+mod resources;
 
 use std::time::{Duration, Instant};
 
 use menel_ipc::msg::{
     ClientMsg, DependencyStatus, FEATURE_DEPENDENCIES_V1, FEATURE_QUEUE_V1,
     FEATURE_WORKTREE_QUEUE_V1, GitPlan, HostMsg, MAX_QUEUE_JOBS, MAX_QUEUE_TRACKS, QueueAction,
-    QueueState, QueueTrack, SessionId, SessionSpec, TrackRule, check_session_name,
+    QueueLaunch, QueueState, QueueTrack, ResourcePlan, SessionId, SessionSpec, TrackRule,
+    check_session_name,
 };
 use menel_workspace::DeclaredSession;
 use serde_json::{Value, json};
@@ -24,6 +26,10 @@ pub(crate) fn cmd_queue(host: &str, args: &[String], io: &mut Io) -> Result<(), 
         "history" | "recover" | "discard" => recovery::run(host, sub, rest, io),
         "dependencies" | "recheck" => dependencies(host, sub, rest, io),
         "start" => cmd_start(host, rest, io),
+        "resources" => resources::show(host, rest, io),
+        "spend" => resources::spend(host, rest, io),
+        "limits" => resources::limits(host, rest, io),
+        "reassign" => resources::reassign(host, rest, io),
         "status" => cmd_control(host, rest, QueueAction::Status, io),
         "pause" => cmd_control(host, rest, QueueAction::Pause, io),
         "resume" => cmd_control(host, rest, QueueAction::Resume, io),
@@ -34,7 +40,7 @@ pub(crate) fn cmd_queue(host: &str, args: &[String], io: &mut Io) -> Result<(), 
 
 fn unknown_subcommand() -> CliError {
     CliError::usage(
-        "`queue` needs the subcommand start, status, dependencies, recheck, history, recover, discard, pause, resume or clear; see `menel-cli queue --help`",
+        "`queue` needs the subcommand start, status, resources, spend, limits, reassign, dependencies, recheck, history, recover, discard, pause, resume or clear; see `menel-cli queue --help`",
     )
 }
 
@@ -113,6 +119,7 @@ fn cmd_start(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     }
     let loaded = crate::workspace::load_mode(&p.pos, io, true)?;
     let rules = loaded.ws.queue_rules();
+    let resource_plan = loaded.ws.queue_resources();
     let graph = rules
         .iter()
         .any(|r| !r.depends_on.is_empty() || !r.check.is_empty());
@@ -123,53 +130,54 @@ fn cmd_start(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     }
     let tracks = tracks_of(loaded.declared)?;
     if let Some(branch) = p.opt("branch") {
-        let request = if graph {
-            ClientMsg::DependencyQueue {
-                parent,
-                jobs,
-                branch: branch.into(),
-                expected: p.opt("at").map(str::to_owned),
-                tracks: tracks.clone(),
-                rules: rules.clone(),
-            }
-        } else {
-            ClientMsg::WorktreeQueue {
-                parent,
-                jobs,
-                branch: branch.to_owned(),
-                expected: p.opt("at").map(str::to_owned),
-                tracks: tracks.clone(),
-            }
+        let launch = QueueLaunch::Worktrees {
+            parent,
+            branch: branch.to_owned(),
+            expected: p.opt("at").map(str::to_owned),
+            jobs,
+            tracks: tracks.clone(),
+            rules: graph.then(|| rules.clone()),
         };
-        let plan = prepare(host, parent, request)?;
+        let git = prepare(host, parent, &resource_plan, launch)?;
+        let shown = Shown {
+            parent,
+            jobs,
+            dry_run: p.flag("dry-run"),
+            as_json: p.flag("json"),
+        };
         return put(
             io.out,
-            &render_worktrees(
-                &plan,
-                &tracks,
-                &rules,
-                parent,
-                jobs,
-                p.flag("dry-run"),
-                p.flag("json"),
-            ),
+            &render_worktrees(&git, &tracks, &rules, &resource_plan, shown),
         );
     }
     if p.flag("dry-run") {
-        return put(io.out, &render_plan(parent, jobs, &tracks, p.flag("json")));
+        return put(
+            io.out,
+            &render_plan(parent, jobs, &tracks, &resource_plan, p.flag("json")),
+        );
     }
+    let launch = QueueLaunch::Plain {
+        parent,
+        jobs,
+        tracks,
+    };
     request(
         host,
         parent,
-        QueueAction::Start { jobs, tracks },
+        |features| resources::launch_msg(features, &resource_plan, launch),
         p.flag("json"),
         io,
     )
 }
 
-fn prepare(host: &str, parent: SessionId, request: ClientMsg) -> Result<GitPlan, CliError> {
+fn prepare(
+    host: &str,
+    parent: SessionId,
+    resource_plan: &ResourcePlan,
+    launch: QueueLaunch,
+) -> Result<GitPlan, CliError> {
     let mut c = Client::connect(host, "menel-cli")?;
-    if matches!(request, ClientMsg::DependencyQueue { .. })
+    if matches!(launch, QueueLaunch::Worktrees { rules: Some(_), .. })
         && !c.features().iter().any(|f| f == FEATURE_DEPENDENCIES_V1)
     {
         return Err(CliError::error("the host does not support dependencies-v1"));
@@ -177,7 +185,8 @@ fn prepare(host: &str, parent: SessionId, request: ClientMsg) -> Result<GitPlan,
     if !c.features().iter().any(|f| f == FEATURE_WORKTREE_QUEUE_V1) {
         return Err(CliError::error("the host is too old for worktree queues"));
     }
-    c.send(request)?;
+    let msg = resources::launch_msg(c.features(), resource_plan, launch)?;
+    c.send(msg)?;
     // The host runs a bounded Git checkout per track. Losing this receipt does not
     // cancel those jobs, so a retry must be an explicit developer decision.
     let deadline = Instant::now() + Duration::from_secs(3600);
@@ -203,17 +212,15 @@ fn render_worktrees(
     plan: &GitPlan,
     specs: &[SessionSpec],
     rules: &[TrackRule],
-    parent: SessionId,
-    jobs: u16,
-    preview: bool,
-    as_json: bool,
+    resource_plan: &ResourcePlan,
+    shown: Shown,
 ) -> String {
     let graph = rules
         .iter()
         .any(|r| !r.depends_on.is_empty() || !r.check.is_empty());
     let tracks = specs.iter().zip(&plan.tracks).zip(rules);
-    if as_json {
-        let rows: Vec<_> = tracks.map(|((s,t),rule)| {
+    if shown.as_json {
+        let mut rows: Vec<Value> = tracks.map(|((s,t),rule)| {
             let mut row=json!({"name":s.name, "kind":format::kind_str(&s.kind), "program":s.program, "args":s.args,
                 "branch":t.branch, "cwd":t.path});
             if graph {
@@ -222,13 +229,13 @@ fn render_worktrees(
             }
             row
         }).collect();
-        return format!(
-            "{}\n",
-            json!({"dry_run":preview, "parent":parent.0, "jobs":jobs,
-            "root":plan.root, "base":plan.base, "branch":plan.branch, "tracks":rows})
-        );
+        resources::add_assignments(&mut rows, resource_plan);
+        let mut out = json!({"dry_run":shown.dry_run, "parent":shown.parent.0, "jobs":shown.jobs,
+            "root":plan.root, "base":plan.base, "branch":plan.branch, "tracks":rows});
+        resources::add_limits(&mut out, resource_plan);
+        return format!("{out}\n");
     }
-    let rows: Vec<_> = tracks
+    let mut rows: Vec<Vec<String>> = tracks
         .map(|((s, t), rule)| {
             let mut row = vec![
                 s.name.clone(),
@@ -248,14 +255,18 @@ fn render_worktrees(
     if graph {
         headers.extend(["NEEDS", "CHECK"]);
     }
+    resources::add_columns(&mut headers, &mut rows, resource_plan);
     format!(
-        "{} parent={} jobs={jobs} root={} branch={} base={}\n{}",
-        if preview { "preview" } else { "queued" },
-        parent.0,
+        "{} parent={} jobs={} root={} branch={} base={}\n{}{}{}",
+        if shown.dry_run { "preview" } else { "queued" },
+        shown.parent.0,
+        shown.jobs,
         plan.root,
         plan.branch,
         plan.base,
-        format::render_table(&headers, &rows)
+        resources::preview_limits(resource_plan),
+        format::render_table(&headers, &rows),
+        resources::alternative_lines(resource_plan, specs),
     )
 }
 
@@ -377,13 +388,34 @@ fn cmd_control(
 ) -> Result<(), CliError> {
     let p = parse("queue", args, &["json"], &["parent"])?;
     p.exact("queue", 0)?;
-    request(host, parent_of(&p)?, action, p.flag("json"), io)
+    let parent = parent_of(&p)?;
+    request(
+        host,
+        parent,
+        |_| Ok(ClientMsg::Queue { parent, action }),
+        p.flag("json"),
+        io,
+    )
+}
+
+/// What a preview prints besides the plan itself.
+struct Shown {
+    parent: SessionId,
+    jobs: u16,
+    dry_run: bool,
+    as_json: bool,
 }
 
 /// The `--dry-run` report. Environment variables are left out: they may hold secrets.
-fn render_plan(parent: SessionId, jobs: u16, tracks: &[SessionSpec], as_json: bool) -> String {
+fn render_plan(
+    parent: SessionId,
+    jobs: u16,
+    tracks: &[SessionSpec],
+    resource_plan: &ResourcePlan,
+    as_json: bool,
+) -> String {
     if as_json {
-        let tracks: Vec<Value> = tracks
+        let mut rows: Vec<Value> = tracks
             .iter()
             .map(|t| {
                 json!({
@@ -395,12 +427,13 @@ fn render_plan(parent: SessionId, jobs: u16, tracks: &[SessionSpec], as_json: bo
                 })
             })
             .collect();
-        return format!(
-            "{}\n",
-            json!({"dry_run": true, "parent": parent.0, "jobs": jobs, "tracks": tracks})
-        );
+        resources::add_assignments(&mut rows, resource_plan);
+        let mut out = json!({"dry_run": true, "parent": parent.0, "jobs": jobs, "tracks": rows});
+        resources::add_limits(&mut out, resource_plan);
+        return format!("{out}\n");
     }
-    let rows: Vec<Vec<String>> = tracks
+    let mut headers = vec!["ORDER", "TRACK", "KIND", "PROGRAM", "ARGS", "CWD"];
+    let mut rows: Vec<Vec<String>> = tracks
         .iter()
         .enumerate()
         .map(|(i, t)| {
@@ -415,18 +448,21 @@ fn render_plan(parent: SessionId, jobs: u16, tracks: &[SessionSpec], as_json: bo
             ]
         })
         .collect();
+    resources::add_columns(&mut headers, &mut rows, resource_plan);
     format!(
-        "parent={} jobs={jobs}\n{}",
+        "parent={} jobs={jobs}\n{}{}{}",
         parent.0,
-        format::render_table(&["ORDER", "TRACK", "KIND", "PROGRAM", "ARGS", "CWD"], &rows)
+        resources::preview_limits(resource_plan),
+        format::render_table(&headers, &rows),
+        resources::alternative_lines(resource_plan, tracks),
     )
 }
 
-/// Sends one queue action to a running host and prints the status it answers with.
+/// Sends the message `build` makes for the host's features and prints the status it answers with.
 fn request(
     host: &str,
     parent: SessionId,
-    action: QueueAction,
+    build: impl FnOnce(&[String]) -> Result<ClientMsg, CliError>,
     as_json: bool,
     io: &mut Io,
 ) -> Result<(), CliError> {
@@ -434,7 +470,8 @@ fn request(
     if !c.features().iter().any(|f| f == FEATURE_QUEUE_V1) {
         return Err(CliError::error("the host is too old for queue"));
     }
-    c.send(ClientMsg::Queue { parent, action })?;
+    let msg = build(c.features())?;
+    c.send(msg)?;
     let deadline = Instant::now() + RECEIPT_WAIT;
     loop {
         match c.recv(deadline.saturating_duration_since(Instant::now())) {
@@ -583,7 +620,7 @@ mod tests {
     fn the_plan_never_shows_the_environment() {
         let tracks = tracks_of(vec![declared("a", None)]).unwrap();
         for as_json in [false, true] {
-            let out = render_plan(SessionId(3), 2, &tracks, as_json);
+            let out = render_plan(SessionId(3), 2, &tracks, &ResourcePlan::default(), as_json);
             assert!(out.contains("make test"), "{out}");
             assert!(
                 !out.contains("TOKEN") && !out.contains("hidden-value"),

@@ -14,7 +14,9 @@
 //!   chunks, or get a fresh `Snapshot` otherwise.
 
 mod recovery;
+mod resources;
 use recovery::{History, Receipt};
+use resources::check_supported;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
@@ -32,11 +34,11 @@ use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
     AgentState, BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1,
     FEATURE_DEPENDENCIES_V1, FEATURE_GIT, FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1,
-    FEATURE_RECOVERY_V1, FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD,
-    FEATURE_WORKTREE_QUEUE_V1, HostMsg, MAX_SCREEN_LINES, MessageAction, MetricsScope,
-    PROTOCOL_VERSION, ProjectColor, QueueAction, SessionId, SessionInfo, SessionKind, SessionSpec,
-    SessionState, Size, TrackRule, WSL_LOGIN_SHELL, check_group_name, check_session_name,
-    validate_agent_report,
+    FEATURE_RECOVERY_V1, FEATURE_RESOURCES_V1, FEATURE_RESTART, FEATURE_SCREEN,
+    FEATURE_WORKTREE_ADD, FEATURE_WORKTREE_QUEUE_V1, HostMsg, MAX_SCREEN_LINES, MessageAction,
+    MetricsScope, PROTOCOL_VERSION, ProjectColor, QueueAction, ResourcePlan, SessionId,
+    SessionInfo, SessionKind, SessionSpec, SessionState, Size, TrackRule, WSL_LOGIN_SHELL,
+    check_group_name, check_session_name, validate_agent_report,
 };
 use menel_ipc::transport::Connection;
 
@@ -248,6 +250,13 @@ enum End {
     Exited(Option<i32>),
     /// The backend lost it; the reason is logged.
     Lost(String),
+}
+
+/// What a worktree queue is declared with.
+struct Declared {
+    tracks: Vec<SessionSpec>,
+    rules: Option<Vec<TrackRule>>,
+    resources: Option<ResourcePlan>,
 }
 
 struct Preparation {
@@ -646,6 +655,7 @@ impl Core {
                             FEATURE_WORKTREE_QUEUE_V1.into(),
                             FEATURE_DEPENDENCIES_V1.into(),
                             FEATURE_RECOVERY_V1.into(),
+                            FEATURE_RESOURCES_V1.into(),
                         ],
                     },
                 );
@@ -662,6 +672,7 @@ impl Core {
                 }
                 let out = self.agents.tick(now);
                 self.broadcast_agent_msgs(out);
+                self.queue_tick();
             }
             Cmd::UnknownRequest(id) => {
                 self.deliver(id, err(ErrorCode::BadRequest, "unknown request"))
@@ -741,14 +752,22 @@ impl Core {
             }
             ClientMsg::Restart { session } => self.restart(id, session),
             ClientMsg::ScreenText { session, lines } => self.screen_text(id, session, lines),
-            ClientMsg::Recovery(action) => self.recovery_request(id, action),
+            ClientMsg::Recovery(action) => self.recovery_request(id, action, None),
+            ClientMsg::Resources(action) => self.resource_request(id, action),
             ClientMsg::WorktreeQueue {
                 parent,
                 branch,
                 expected,
                 jobs,
                 tracks,
-            } => self.prepare_queue(id, parent, branch, expected, jobs, (tracks, None)),
+            } => {
+                let declared = Declared {
+                    tracks,
+                    rules: None,
+                    resources: None,
+                };
+                self.prepare_queue(id, parent, branch, expected, jobs, declared);
+            }
             ClientMsg::DependencyQueue {
                 parent,
                 branch,
@@ -756,7 +775,14 @@ impl Core {
                 jobs,
                 tracks,
                 rules,
-            } => self.prepare_queue(id, parent, branch, expected, jobs, (tracks, Some(rules))),
+            } => {
+                let declared = Declared {
+                    tracks,
+                    rules: Some(rules),
+                    resources: None,
+                };
+                self.prepare_queue(id, parent, branch, expected, jobs, declared);
+            }
             ClientMsg::Dependencies { parent, recheck } => self.dependencies(id, parent, recheck),
             ClientMsg::GitWorktreeAdd {
                 session,
@@ -819,7 +845,7 @@ impl Core {
                     },
                 );
             }
-            ClientMsg::Queue { parent, action } => self.queue_request(id, parent, action),
+            ClientMsg::Queue { parent, action } => self.queue_request(id, parent, action, None),
         }
     }
 
@@ -832,8 +858,13 @@ impl Core {
         branch: String,
         expected: Option<String>,
         jobs: u16,
-        (tracks, rules): (Vec<SessionSpec>, Option<Vec<TrackRule>>),
+        declared: Declared,
     ) {
+        let Declared {
+            tracks,
+            rules,
+            resources,
+        } = declared;
         let bad = |message: &str| err(ErrorCode::BadRequest, message);
         if let Err(e) = self.history.available() {
             return self.deliver(client, bad(&e));
@@ -866,6 +897,13 @@ impl Core {
         {
             return self.deliver(client, bad(&e));
         }
+        if let Some(plan) = resources
+            && let Err(e) = queue
+                .set_resources(plan)
+                .and_then(|()| check_supported(&queue))
+        {
+            return self.deliver(client, bad(&e));
+        }
         let preview = s.preview.take();
         let expected = if let Some(sha) = expected {
             let Some((reviewed, plan)) = preview else {
@@ -892,7 +930,14 @@ impl Core {
         self.git_pump(parent);
     }
 
-    fn queue_request(&mut self, client: ClientId, parent: SessionId, action: QueueAction) {
+    /// `resources` only applies to `Start`.
+    fn queue_request(
+        &mut self,
+        client: ClientId,
+        parent: SessionId,
+        action: QueueAction,
+        resources: Option<ResourcePlan>,
+    ) {
         if !self.sessions.contains_key(&parent) {
             return self.unknown_session(client, parent);
         }
@@ -926,7 +971,14 @@ impl Core {
                 if self.queues.contains_key(&parent) {
                     return self.deliver(client, bad("this session already has a queue"));
                 }
-                match TaskQueue::new(parent, jobs, tracks) {
+                let queue = TaskQueue::new(parent, jobs, tracks).and_then(|mut q| {
+                    if let Some(plan) = resources {
+                        q.set_resources(plan)?;
+                        check_supported(&q)?;
+                    }
+                    Ok(q)
+                });
+                match queue {
                     Ok(q) => self.queues.insert(parent, q),
                     Err(e) => return self.deliver(client, bad(&e)),
                 };
@@ -940,7 +992,8 @@ impl Core {
                 if matches!(action, QueueAction::Pause) {
                     q.pause();
                 } else {
-                    q.resume();
+                    q.resume(Instant::now());
+                    self.resolve_budget(parent);
                     self.queue_pump(parent);
                 }
             }
@@ -949,12 +1002,14 @@ impl Core {
                     return self.deliver(client, bad("the queue still has active sessions"));
                 }
                 if let Some(task) = self.queues.get(&parent).and_then(TaskQueue::task_id) {
-                    if let Err(e) = self.history.forget(task, client, Some(parent)) {
-                        self.deliver(client, bad(&e));
+                    match self.history.forget(task, client, Some(parent)) {
+                        Ok(()) => self.resolve_budget(parent),
+                        Err(e) => self.deliver(client, bad(&e)),
                     }
                     return;
                 }
                 self.queues.remove(&parent);
+                self.resolve_budget(parent);
                 if let Some(s) = self.sessions.get_mut(&parent) {
                     s.preview = None;
                 }
@@ -1008,19 +1063,24 @@ impl Core {
     }
 
     fn queue_pump(&mut self, parent: SessionId) {
+        self.dispatch(parent);
+        self.raise_budget(parent);
+    }
+
+    fn dispatch(&mut self, parent: SessionId) {
         self.checkpoint(parent);
         while self.shutdown_deadline.is_none() && self.session_running(parent) {
             let Some(q) = self.queues.get_mut(&parent) else {
                 return;
             };
-            if let Some((index, inputs)) = q.verification() {
+            if let Some((index, inputs)) = q.verification(Instant::now()) {
                 if let Some(s) = self.sessions.get_mut(&parent) {
                     s.git.push_change(Job::Verify { index, inputs });
                     self.git_pump(parent);
                 }
                 return;
             }
-            let Some((index, spec)) = q.next_launch() else {
+            let Some((index, spec)) = q.next_launch(Instant::now()) else {
                 return;
             };
             self.launch_track(parent, index, spec);
@@ -1595,7 +1655,7 @@ impl Core {
                 if let Some(parent) = info.parent
                     && let Some(q) = self.queues.get_mut(&parent)
                 {
-                    q.running(id);
+                    q.running(id, Instant::now());
                     self.checkpoint(parent);
                 }
                 self.broadcast(HostMsg::SessionCreated(info));
@@ -1776,6 +1836,7 @@ impl Core {
                 if self.sessions.get(&session).is_some_and(Session::is_active) {
                     if let MetricsScope::Session(s) = metrics.scope {
                         self.agents.on_metrics(s, &metrics, now_ms());
+                        self.queue_sample(s, &metrics);
                     }
                     self.broadcast(HostMsg::Metrics(metrics));
                 }
@@ -1927,6 +1988,7 @@ impl Core {
         // Requests still queued cannot run any more: answer them.
         self.git_pump(id);
         self.queues.remove(&id);
+        self.resolve_budget(id);
         self.queue_session_ended(id, state == SessionState::Exited(Some(0)));
     }
 

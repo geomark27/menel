@@ -11,9 +11,11 @@ pub use dependencies::*;
 pub mod git;
 pub mod guest;
 pub mod messaging;
+mod resources;
 
 pub use git::{GitBranch, GitError, GitErrorKind, GitInfo, GitPlan, GitPlanTrack, GitWorktree};
 pub use messaging::*;
+pub use resources::*;
 
 pub const PROTOCOL_VERSION: u16 = 4;
 
@@ -511,6 +513,7 @@ pub enum ClientMsg {
         recheck: Option<(String, String)>,
     },
     Recovery(RecoveryAction),
+    Resources(ResourceAction),
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -637,6 +640,7 @@ pub enum HostMsg {
     Recovery {
         tasks: Vec<(bool, RecoveryRecord)>,
     },
+    Resources(ResourceStatus),
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.

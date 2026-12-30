@@ -48,9 +48,10 @@ See [Run a queue](guide/alpha.md#run-a-queue-of-child-sessions).
 
 C0 [local messaging](guide/agent-messaging.md), C1
 [worktree queues](guide/alpha.md#prepare-a-worktree-per-track), C2
-[dependency scheduling](guide/alpha.md#schedule-tracks-with-dependencies) and C3
-[supervised recovery](adr/0030-queue-recovery.md) are in validation.
-C4–C7 remain proposed. [ADR-0026](adr/0026-native-orchestration.md#delivery-and-acceptance)
+[dependency scheduling](guide/alpha.md#schedule-tracks-with-dependencies), C3
+[supervised recovery](adr/0030-queue-recovery.md) and C4
+[resource limits](guide/alpha.md#limit-resources-and-reassign-tracks) are in validation.
+C5–C7 remain proposed. [ADR-0026](adr/0026-native-orchestration.md#delivery-and-acceptance)
 defines their acceptance scenarios. Developers can use messaging independently and
 retain control over launches, permissions, integration and publication.
 
@@ -60,7 +61,7 @@ retain control over launches, permissions, integration and publication.
 | [C1](guide/alpha.md#prepare-a-worktree-per-track) | Parent branch and isolated worktrees for visible child sessions |
 | [C2](guide/alpha.md#schedule-tracks-with-dependencies) | Dependency scheduling based on verified prerequisites |
 | [C3](guide/alpha.md#recover-a-worktree-queue) | Durable task state and supervised recovery after host restart |
-| C4 | Provider and model selection within resource and cost limits |
+| [C4](guide/alpha.md#limit-resources-and-reassign-tracks) | Provider and model selection within resource and cost limits |
 | C5 | Developer-led integration and one validated handoff |
 | C6 | Unified view of progress, communication and intervention controls |
 | C7 | Optional provider-neutral orchestration from a goal or saved plan |

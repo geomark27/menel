@@ -316,6 +316,10 @@ fn unsupported() -> io::Error {
     )
 }
 
+pub(crate) fn can_sample() -> bool {
+    cfg!(any(windows, target_os = "linux"))
+}
+
 pub(crate) fn snapshot() -> io::Result<Vec<ProcEntry>> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {

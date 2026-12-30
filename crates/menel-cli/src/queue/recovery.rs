@@ -1,7 +1,16 @@
 //! Inspect checkpoints or attach one to a live parent without starting any commands.
 
+use super::resources;
 use super::*;
-use menel_ipc::msg::{FEATURE_RECOVERY_V1, RecoveryAction, RecoveryRecord};
+use menel_ipc::msg::{
+    FEATURE_RECOVERY_V1, QueueLaunch, RecoveryAction, RecoveryRecord, ResourcePlan,
+};
+
+/// What `run` sends: a plain recovery action, or a restore carrying the queue's resource plan.
+enum Sent {
+    Action(RecoveryAction),
+    Restore(QueueLaunch, ResourcePlan),
+}
 
 fn task(raw: &str) -> Result<u64, CliError> {
     raw.parse::<u64>()
@@ -22,36 +31,44 @@ pub(super) fn run(host: &str, sub: &str, args: &[String], io: &mut Io) -> Result
         },
         if restoring { &["parent"] } else { &[] },
     )?;
-    let action = match sub {
+    let sent = match sub {
         "history" => {
             p.exact("queue", 0)?;
-            RecoveryAction::History
+            Sent::Action(RecoveryAction::History)
         }
         "discard" => {
             p.exact("queue", 1)?;
-            RecoveryAction::Discard {
+            Sent::Action(RecoveryAction::Discard {
                 id: task(&p.pos[0])?,
-            }
+            })
         }
         _ => {
             p.exact("queue", 2)?;
             let parent = parent_of(&p)?;
             let id = task(&p.pos[0])?;
             let plan = crate::workspace::load_mode(&p.pos[1..], io, true)?;
-            RecoveryAction::Recover {
+            let resource_plan = plan.ws.queue_resources();
+            let launch = QueueLaunch::Recover {
                 id,
                 parent,
                 tracks: tracks_of(plan.declared)?,
                 rules: plan.ws.queue_rules(),
                 ack_interrupted: p.flag("ack-interrupted"),
-            }
+            };
+            Sent::Restore(launch, resource_plan)
         }
     };
     let mut c = Client::connect(host, "menel-cli")?;
     if !c.features().iter().any(|f| f == FEATURE_RECOVERY_V1) {
         return Err(CliError::error("host does not support queue-recovery-v1"));
     }
-    c.send(ClientMsg::Recovery(action))?;
+    let msg = match sent {
+        Sent::Action(action) => ClientMsg::Recovery(action),
+        Sent::Restore(launch, resource_plan) => {
+            resources::launch_msg(c.features(), &resource_plan, launch)?
+        }
+    };
+    c.send(msg)?;
     let deadline = Instant::now()
         + if restoring {
             Duration::from_secs(1500)

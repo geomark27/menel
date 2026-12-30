@@ -1276,6 +1276,17 @@ impl Drop for TrackRepo {
 impl TrackRepo {
     /// `None` when `git` is not installed.
     fn new() -> Option<TrackRepo> {
+        let mut plan = String::from("[workspace]\nname = \"demo\"\n");
+        for name in ["one", "two"] {
+            plan.push_str(&format!(
+                "\n[[session]]\nname = \"{name}\"\ncommand = [\"{}\"]\n",
+                shell()
+            ));
+        }
+        TrackRepo::with_plan(&plan)
+    }
+
+    fn with_plan(plan: &str) -> Option<TrackRepo> {
         if !std::process::Command::new("git")
             .arg("--version")
             .output()
@@ -1291,13 +1302,6 @@ impl TrackRepo {
         repo.git(&["init", "-q"]);
         repo.git(&["symbolic-ref", "HEAD", "refs/heads/develop"]);
         repo.git(&["config", "core.autocrlf", "false"]);
-        let mut plan = String::from("[workspace]\nname = \"demo\"\n");
-        for name in ["one", "two"] {
-            plan.push_str(&format!(
-                "\n[[session]]\nname = \"{name}\"\ncommand = [\"{}\"]\n",
-                shell()
-            ));
-        }
         std::fs::write(repo.root().join("menel.toml"), plan).unwrap();
         repo.commit("plan");
         Some(repo)
@@ -1357,11 +1361,21 @@ impl TrackRepo {
     }
 
     fn queue_start_jobs(&self, host: &Host, parent: &str, jobs: &str, at: Option<&str>) -> Out {
-        let root = self.root();
+        self.queue_start_path(host, &self.root(), parent, jobs, at)
+    }
+
+    fn queue_start_path(
+        &self,
+        host: &Host,
+        path: &std::path::Path,
+        parent: &str,
+        jobs: &str,
+        at: Option<&str>,
+    ) -> Out {
         let mut args = vec![
             "queue",
             "start",
-            root.to_str().unwrap(),
+            path.to_str().unwrap(),
             "--parent",
             parent,
             "--jobs",
@@ -2064,4 +2078,521 @@ fn queue_dependency_cycles_and_unchecked_prerequisites_change_nothing() {
             assert_eq!(repo.snapshot(&host), before, "{tracks:?}");
         }
     }
+}
+
+/// A folder removed on drop. Declare it before the host, whose sessions run inside it.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Scratch {
+    fn with_plan(plan: &str) -> Scratch {
+        let dir = Scratch(std::env::temp_dir().join(unique("resources")));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.join("menel.toml"), plan).unwrap();
+        dir
+    }
+}
+
+/// A command running one of two scripts in the platform shell.
+fn script_command<'a>(unix: &'a str, windows: &'a str) -> [&'a str; 3] {
+    if std::env::consts::OS == "windows" {
+        ["cmd.exe", "/c", windows]
+    } else {
+        ["sh", "-c", unix]
+    }
+}
+
+fn track_toml(name: &str, command: &[&str], extra: &str) -> String {
+    format!("\n[[session]]\nname = \"{name}\"\ncommand = {command:?}\n{extra}")
+}
+
+fn alternative_toml(name: &str, command: &[&str], extra: &str) -> String {
+    format!(
+        "\n[[session.alternative]]\nname = \"{name}\"\nprovider = \"other-ai\"\n\
+         model = \"other-model\"\ncommand = {command:?}\n{extra}"
+    )
+}
+
+const LABELS: &str = "provider = \"example-ai\"\nmodel = \"example-model\"\n";
+
+/// Two shell tracks with a provider under a spend limit, the first with one alternative.
+fn spend_plan(spend_usd: u32, alternative_arg: &str) -> String {
+    format!(
+        "[workspace]\nname = \"demo\"\n[queue]\nspend_usd = {spend_usd}\n{}{}{}",
+        track_toml("one", &[shell()], LABELS),
+        alternative_toml("spare", &[shell(), alternative_arg], ""),
+        track_toml("two", &[shell()], LABELS),
+    )
+}
+
+fn queue_json(host: &Host, action: &str, parent: &str) -> serde_json::Value {
+    let o = host.cli(&["queue", action, "--parent", parent, "--json"]);
+    assert_eq!(o.code, 0, "{action}: {}", o.err);
+    wait_json(&o)
+}
+
+fn queue_until(
+    host: &Host,
+    parent: &str,
+    ready: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let v = queue_json(host, "status", parent);
+        if ready(&v) {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "queue stuck at {v}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn start_plain(host: &Host, dir: &Scratch, parent: &str, jobs: &str) {
+    let path = dir.0.to_str().unwrap();
+    let o = host.cli(&[
+        "queue", "start", path, "--parent", parent, "--jobs", jobs, "--json",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.err);
+}
+
+fn created_ms(host: &Host, session: u64) -> u64 {
+    let o = host.cli(&["insights", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    let rows = v["sessions"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["id"] == session);
+    let row = row.unwrap_or_else(|| panic!("no session {session}: {v}"));
+    row["created_ms"].as_u64().unwrap()
+}
+
+fn queue_spend(
+    host: &Host,
+    dir: &Scratch,
+    parent: &str,
+    (session, created_ms): (u64, u64),
+    source: &str,
+    usd_micros: u64,
+) -> Out {
+    let file = dir.0.join("costs.json");
+    let costs = serde_json::json!([{
+        "session_id": session,
+        "created_ms": created_ms,
+        "source": source,
+        "usd_micros": usd_micros,
+    }]);
+    std::fs::write(&file, costs.to_string()).unwrap();
+    let path = file.to_str().unwrap();
+    host.cli(&[
+        "queue", "spend", "--costs", path, "--parent", parent, "--json",
+    ])
+}
+
+fn assert_budget_item(host: &Host, parent: &str) {
+    let o = host.cli(&["attention", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    assert!(
+        v.as_array().unwrap().iter().any(|i| {
+            i["kind"] == "budget_over" && i["session"].as_u64() == parent.parse().ok()
+        }),
+        "{v}"
+    );
+}
+
+fn keys(v: &serde_json::Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn queue_resources_offline_preview_hides_env_values() {
+    let extra = format!("env = {{ DECLARED_KEY = \"declared-secret\" }}\n{LABELS}");
+    let plan = format!(
+        "[workspace]\nname = \"demo\"\n\
+         [queue]\nmemory_mb = 4096\ncpu_cores = 2.5\nspend_usd = 5\n{}{}",
+        track_toml("api", &[shell()], &extra),
+        alternative_toml(
+            "spare",
+            &["spare-tool", "--fast"],
+            "env = { SPARE_KEY = \"spare-secret\" }\n"
+        ),
+    );
+    let dir = Scratch::with_plan(&plan);
+    let preview = |path: &str, as_json: bool| {
+        let mut args = vec![
+            "queue",
+            "start",
+            path,
+            "--parent",
+            "1",
+            "--jobs",
+            "1",
+            "--dry-run",
+        ];
+        if as_json {
+            args.push("--json");
+        }
+        let o = cli_on(&unique("no-host"), &args);
+        assert_eq!(o.code, 0, "{}", o.err);
+        assert!(!o.text().contains("secret"), "{}", o.text());
+        o
+    };
+    let path = dir.0.to_str().unwrap();
+
+    let text = preview(path, false).text();
+    for expected in [
+        "limits: memory=4096MB cpu=2.5 spend=5.000000USD mode=pause",
+        "alternative api/spare provider=other-ai model=other-model",
+        "env=SPARE_KEY",
+        "spare-tool",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+
+    let v = wait_json(&preview(path, true));
+    assert_eq!(
+        v["limits"],
+        serde_json::json!({
+            "memory_mb": 4096,
+            "cpu_cores": 2.5,
+            "spend_usd_micros": 5_000_000,
+            "mode": "pause",
+        })
+    );
+    assert_eq!(v["tracks"][0]["provider"], "example-ai", "{v}");
+    assert_eq!(v["tracks"][0]["model"], "example-model", "{v}");
+    assert_eq!(
+        v["tracks"][0]["alternatives"],
+        serde_json::json!([{
+            "name": "spare",
+            "provider": "other-ai",
+            "model": "other-model",
+            "program": "spare-tool",
+            "args": ["--fast"],
+            "env_names": ["SPARE_KEY"],
+        }])
+    );
+
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/resources");
+    let v = wait_json(&preview(example, true));
+    assert_eq!(v["tracks"].as_array().unwrap().len(), 2, "{v}");
+}
+
+#[test]
+fn queue_resources_refuse_enforce_at_preview() {
+    let plan = format!(
+        "[workspace]\nname = \"demo\"\n[queue]\nmemory_mb = 4096\nmode = \"enforce\"\n{}{}",
+        track_toml("one", &[shell()], ""),
+        track_toml("two", &[shell()], ""),
+    );
+    let Some(repo) = TrackRepo::with_plan(&plan) else {
+        return;
+    };
+    let host = Host::start("res-enforce");
+    let parent = repo.lead(&host);
+    let o = repo.queue_start(&host, &parent, None);
+    assert!(o.err.contains("enforce"), "{}", o.err);
+    repo.assert_refused(&host, &parent);
+}
+
+#[test]
+fn queue_resources_require_the_reviewed_limits_and_alternatives() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("res-plan");
+    let parent = repo.lead(&host);
+    let base = repo.head();
+    // Outside the checkout, so editing it moves neither HEAD nor the dirty state.
+    let file = repo.dir.join("menel.toml");
+    let write = |plan: String| std::fs::write(&file, plan).unwrap();
+    let start = |at: Option<&str>| repo.queue_start_path(&host, &file, &parent, "1", at);
+    let preview = || {
+        write(spend_plan(5, "-i"));
+        let o = start(None);
+        assert_eq!(o.code, 0, "{}", o.err);
+    };
+    let before = repo.snapshot(&host);
+    for changed in [spend_plan(6, "-i"), spend_plan(5, "-x")] {
+        preview();
+        write(changed);
+        let o = start(Some(&base));
+        assert_eq!(o.code, 1, "{} {}", o.text(), o.err);
+        assert!(o.err.contains("plan changed"), "{}", o.err);
+        assert_eq!(repo.snapshot(&host), before);
+    }
+    // The unchanged file is accepted, so the refusals above are about the edits.
+    preview();
+    let o = start(Some(&base));
+    assert_eq!(o.code, 0, "{}", o.err);
+}
+
+#[test]
+fn queue_spend_limit_holds_the_next_provider_worker() {
+    let mut plan = String::from("[workspace]\nname = \"demo\"\n[queue]\nspend_usd = 1\n");
+    for name in ["one", "two", "three"] {
+        plan.push_str(&track_toml(name, &[shell()], LABELS));
+    }
+    let dir = Scratch::with_plan(&plan);
+    let host = Host::start("res-spend");
+    let parent = host.spawn_shell();
+    start_plain(&host, &dir, &parent, "1");
+
+    let v = queue_until(&host, &parent, |v| v["tracks"][0]["state"] == "running");
+    let first = v["tracks"][0]["session"].as_u64().unwrap();
+    let first = (first, created_ms(&host, first));
+    exit_worker(&host, &v["tracks"][0]);
+    let v = queue_until(&host, &parent, |v| {
+        v["tracks"][0]["state"] == "succeeded" && v["paused"] == true
+    });
+    assert_unlaunched(&v["tracks"][1]);
+    assert_budget_item(&host, &parent);
+    let status = queue_json(&host, "resources", &parent);
+    assert_eq!(status["paused"], true, "{status}");
+    assert!(
+        status["reason"].as_str().unwrap().contains("no cost"),
+        "{status}"
+    );
+    assert_eq!(status["spend"]["missing"], 1, "{status}");
+    assert_eq!(
+        status["tracks"][0]["spend_usd_micros"],
+        serde_json::json!({"value": null, "source": "unavailable"}),
+        "{status}"
+    );
+
+    let stale = queue_spend(&host, &dir, &parent, (first.0, first.1 + 1), "reported", 1);
+    assert_eq!(stale.code, 1, "{} {}", stale.text(), stale.err);
+    assert!(stale.err.contains("earlier session"), "{}", stale.err);
+    assert_eq!(queue_json(&host, "resources", &parent), status);
+
+    let o = queue_spend(&host, &dir, &parent, first, "reported", 400_000);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(wait_json(&o)["paused"], true);
+    queue_json(&host, "resume", &parent);
+    let v = queue_until(&host, &parent, |v| v["tracks"][1]["state"] == "running");
+    assert_unlaunched(&v["tracks"][2]);
+    let second = v["tracks"][1]["session"].as_u64().unwrap();
+    let second = (second, created_ms(&host, second));
+    exit_worker(&host, &v["tracks"][1]);
+    queue_until(&host, &parent, |v| {
+        v["tracks"][1]["state"] == "succeeded" && v["paused"] == true
+    });
+
+    let o = queue_spend(&host, &dir, &parent, second, "estimated", 700_000);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = queue_json(&host, "resume", &parent);
+    assert_eq!(v["paused"], true, "{v}");
+    assert_unlaunched(&v["tracks"][2]);
+    let status = queue_json(&host, "resources", &parent);
+    assert!(
+        status["reason"].as_str().unwrap().contains("reached"),
+        "{status}"
+    );
+    assert_eq!(status["spend"]["reported_usd_micros"], 400_000, "{status}");
+    assert_eq!(status["spend"]["estimated_usd_micros"], 700_000, "{status}");
+    assert_budget_item(&host, &parent);
+
+    let o = host.cli(&[
+        "queue",
+        "limits",
+        "--parent",
+        &parent,
+        "--spend-usd",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let raised = wait_json(&o);
+    assert_eq!(raised["paused"], true, "{raised}");
+    assert_eq!(raised["limits"]["spend_usd_micros"], 2_000_000, "{raised}");
+    assert_unlaunched(&queue_json(&host, "status", &parent)["tracks"][2]);
+    queue_json(&host, "resume", &parent);
+    queue_until(&host, &parent, |v| v["tracks"][2]["state"] == "running");
+}
+
+#[test]
+fn queue_reassign_runs_the_alternative_with_only_its_environment() {
+    let alternative = script_command(
+        "if [ -z \"${MENEL_TEST_ORIGINAL+x}\" ]; then echo absent > original.txt; \
+         else echo present > original.txt; fi; \
+         echo \"$MENEL_TEST_ALTERNATIVE\" > alternative.txt; echo ran > marker.txt",
+        "(if defined MENEL_TEST_ORIGINAL (echo present>original.txt) \
+         else (echo absent>original.txt)) \
+         & (if defined MENEL_TEST_ALTERNATIVE (echo own>alternative.txt)) \
+         & echo ran>marker.txt",
+    );
+    let declared = format!("env = {{ MENEL_TEST_ORIGINAL = \"original\" }}\n{LABELS}");
+    let plan = format!(
+        "[workspace]\nname = \"demo\"\n{}{}{}{}",
+        track_toml("one", &[shell()], LABELS),
+        alternative_toml("spare", &[shell()], ""),
+        track_toml("two", &[shell()], &declared),
+        alternative_toml(
+            "spare",
+            &alternative,
+            "env = { MENEL_TEST_ALTERNATIVE = \"own\" }\n"
+        ),
+    );
+    let Some(repo) = TrackRepo::with_plan(&plan) else {
+        return;
+    };
+    let host = Host::start("res-reassign");
+    let parent = repo.lead(&host);
+    start_jobs(&repo, &host, &parent, "1");
+    let v = queue_until(&host, &parent, |v| v["tracks"][0]["state"] == "running");
+    assert_unlaunched(&v["tracks"][1]);
+
+    let reassign = |track: &str, to: &str| {
+        host.cli(&[
+            "queue", "reassign", track, "--to", to, "--parent", &parent, "--json",
+        ])
+    };
+    let status = queue_json(&host, "resources", &parent);
+    assert_eq!(status["tracks"][1]["options"], serde_json::json!(["spare"]));
+    for (track, to, expected) in [
+        ("one", "spare", "already started"),
+        ("two", "unknown", "no alternative"),
+        ("unknown", "spare", "unknown track"),
+    ] {
+        let o = reassign(track, to);
+        assert_eq!(o.code, 1, "{track} {to}: {}", o.text());
+        assert!(o.err.contains(expected), "{}", o.err);
+    }
+
+    let o = reassign("two", "spare");
+    assert_eq!(o.code, 0, "{}", o.err);
+    let status = wait_json(&o);
+    assert_eq!(status["tracks"][1]["assignment"], "spare", "{status}");
+    assert_eq!(status["tracks"][1]["provider"], "other-ai", "{status}");
+    assert_eq!(status["tracks"][1]["model"], "other-model", "{status}");
+
+    exit_worker(&host, &v["tracks"][0]);
+    queue_until(&host, &parent, |v| v["tracks"][1]["state"] == "succeeded");
+    let tree = repo.trees().join("demo-agent-2");
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(tree.join(name));
+        text.unwrap_or_else(|e| panic!("{name}: {e}"))
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(read("marker.txt"), "ran");
+    assert_eq!(read("original.txt"), "absent");
+    assert_eq!(read("alternative.txt"), "own");
+}
+
+#[test]
+fn queue_recovery_covers_the_resource_plan() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let mut host = Host::start("res-recover");
+    let parent = repo.lead(&host);
+    let file = repo.dir.join("menel.toml");
+    std::fs::write(&file, spend_plan(5, "-i")).unwrap();
+    let base = repo.head();
+    for at in [None, Some(base.as_str())] {
+        let o = repo.queue_start_path(&host, &file, &parent, "1", at);
+        assert_eq!(o.code, 0, "{}", o.err);
+    }
+    let before = history_until(&host, &["running", "pending"]);
+    let id = before["id"].as_u64().unwrap();
+
+    host.restart();
+    let parent = repo.lead(&host);
+    std::fs::write(&file, spend_plan(6, "-i")).unwrap();
+    assert_recovery_refused(&host, id, &file, &parent, true);
+    let o = recover(&host, id, &file, &parent, true);
+    assert!(o.err.contains("definition changed"), "{}", o.err);
+
+    std::fs::write(&file, spend_plan(5, "-i")).unwrap();
+    let o = recover(&host, id, &file, &parent, true);
+    assert_recovered_paused(&host, &o, &parent);
+    let status = queue_json(&host, "resources", &parent);
+    assert_eq!(status["limits"]["spend_usd_micros"], 5_000_000, "{status}");
+    assert_eq!(status["spend"]["missing"], 1, "{status}");
+}
+
+#[test]
+fn queue_without_resources_keeps_its_json() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("res-none");
+    let parent = repo.lead(&host);
+    let root = repo.root();
+    let o = host.cli(&[
+        "queue",
+        "start",
+        root.to_str().unwrap(),
+        "--parent",
+        &parent,
+        "--jobs",
+        "1",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    assert_eq!(keys(&v), ["dry_run", "jobs", "parent", "tracks"], "{v}");
+    assert_eq!(
+        keys(&v["tracks"][0]),
+        ["args", "cwd", "kind", "name", "program"],
+        "{v}"
+    );
+
+    let o = repo.queue_start_jobs(&host, &parent, "1", None);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    assert_eq!(
+        keys(&v),
+        [
+            "base", "branch", "dry_run", "jobs", "parent", "root", "tracks"
+        ],
+        "{v}"
+    );
+    assert_eq!(
+        keys(&v["tracks"][0]),
+        ["args", "branch", "cwd", "kind", "name", "program"],
+        "{v}"
+    );
+
+    let o = repo.queue_start_jobs(&host, &parent, "1", Some(&repo.head()));
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = queue_until(&host, &parent, |v| v["tracks"][0]["state"] == "running");
+    assert_eq!(keys(&v), ["jobs", "parent", "paused", "tracks"], "{v}");
+    assert_eq!(keys(&v["tracks"][0]), ["name", "session", "state"], "{v}");
+}
+
+#[test]
+fn queue_memory_limit_pauses_without_stopping_the_running_track() {
+    // Sampling is what the limit needs, and only these systems have it.
+    if !matches!(std::env::consts::OS, "linux" | "windows") {
+        return;
+    }
+    let sleep = script_command("sleep 120", "ping -n 121 127.0.0.1 >nul");
+    let plan = format!(
+        "[workspace]\nname = \"demo\"\n[queue]\nmemory_mb = 1\n{}{}",
+        track_toml("one", &sleep, ""),
+        track_toml("two", &sleep, ""),
+    );
+    let dir = Scratch::with_plan(&plan);
+    let host = Host::start("res-memory");
+    let parent = host.spawn_shell();
+    start_plain(&host, &dir, &parent, "2");
+
+    let v = queue_until(&host, &parent, |v| {
+        assert_unlaunched(&v["tracks"][1]);
+        v["paused"] == true
+    });
+    assert_eq!(v["tracks"][0]["state"], "running", "{v}");
+    let status = queue_json(&host, "resources", &parent);
+    assert!(
+        status["reason"].as_str().unwrap().contains("memory"),
+        "{status}"
+    );
+    assert_budget_item(&host, &parent);
+    let rows = ls_rows(&host);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let worker = rows.iter().find(|r| r["id"] == v["tracks"][0]["session"]);
+    assert_eq!(worker.unwrap()["state"], "running", "{rows:?}");
 }

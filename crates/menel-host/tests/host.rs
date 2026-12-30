@@ -20,10 +20,10 @@ use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
     ClientMsg, Envelope, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1,
     FEATURE_DEPENDENCIES_V1, FEATURE_GIT, FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1,
-    FEATURE_RECOVERY_V1, FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD,
-    FEATURE_WORKTREE_QUEUE_V1, HostMsg, MessageAction, MessageKind, MessageOutcome, MessageResult,
-    MessageSnapshot, PROTOCOL_VERSION, ProjectColor, QueueAction, QueueState, SeqCheck, SessionId,
-    SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    FEATURE_RECOVERY_V1, FEATURE_RESOURCES_V1, FEATURE_RESTART, FEATURE_SCREEN,
+    FEATURE_WORKTREE_ADD, FEATURE_WORKTREE_QUEUE_V1, HostMsg, MessageAction, MessageKind,
+    MessageOutcome, MessageResult, MessageSnapshot, PROTOCOL_VERSION, ProjectColor, QueueAction,
+    QueueState, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -322,7 +322,8 @@ fn hello_and_version_mismatch() {
                     FEATURE_MESSAGING_V1,
                     FEATURE_WORKTREE_QUEUE_V1,
                     FEATURE_DEPENDENCIES_V1,
-                    FEATURE_RECOVERY_V1
+                    FEATURE_RECOVERY_V1,
+                    FEATURE_RESOURCES_V1
                 ]
             );
             assert_eq!(host_pid, std::process::id());

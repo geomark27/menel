@@ -96,6 +96,11 @@ pub fn sample(pid: u32) -> io::Result<ProcSample> {
     platform::sample(pid)
 }
 
+/// Whether [`snapshot`] and [`sample`] are implemented on this operating system.
+pub fn can_sample() -> bool {
+    platform::can_sample()
+}
+
 /// Descendants of `root` in `snap` (children, grandchildren, ...), breadth first; `root`
 /// itself is not included.
 ///
