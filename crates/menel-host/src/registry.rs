@@ -13,6 +13,9 @@
 //!   reconnect and `Attach` with `from_seq` to resume without loss while the ring still has the
 //!   chunks, or get a fresh `Snapshot` otherwise.
 
+mod recovery;
+use recovery::{History, Receipt};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,11 +31,12 @@ use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
     AgentState, BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1,
-    FEATURE_DEPENDENCIES_V1, FEATURE_GIT, FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1, FEATURE_RESTART,
-    FEATURE_SCREEN, FEATURE_WORKTREE_ADD, FEATURE_WORKTREE_QUEUE_V1, HostMsg, MAX_SCREEN_LINES,
-    MessageAction, MetricsScope, PROTOCOL_VERSION, ProjectColor, QueueAction, SessionId,
-    SessionInfo, SessionKind, SessionSpec, SessionState, Size, TrackRule, WSL_LOGIN_SHELL,
-    check_group_name, check_session_name, validate_agent_report,
+    FEATURE_DEPENDENCIES_V1, FEATURE_GIT, FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1,
+    FEATURE_RECOVERY_V1, FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD,
+    FEATURE_WORKTREE_QUEUE_V1, HostMsg, MAX_SCREEN_LINES, MessageAction, MetricsScope,
+    PROTOCOL_VERSION, ProjectColor, QueueAction, SessionId, SessionInfo, SessionKind, SessionSpec,
+    SessionState, Size, TrackRule, WSL_LOGIN_SHELL, check_group_name, check_session_name,
+    validate_agent_report,
 };
 use menel_ipc::transport::Connection;
 
@@ -364,8 +368,7 @@ pub(crate) struct Core {
     next_session: u64,
     next_git_job: u64,
     sessions: BTreeMap<SessionId, Session>,
-    /// Keyed by parent. A queue lives only while its parent runs, so it is bounded by the
-    /// running sessions. Never persisted.
+    history: History,
     messaging: crate::messaging::Messaging,
     queues: BTreeMap<SessionId, TaskQueue>,
     clients: HashMap<ClientId, Client>,
@@ -439,7 +442,10 @@ impl Core {
                 },
             );
         }
+        let mut next_session = parts.state.next_session_id;
+        let history = History::open(&parts.state_dir, &mut next_session);
         Ok(Core {
+            history,
             rx: parts.rx,
             cmd_tx: parts.cmd_tx,
             events_tx,
@@ -447,7 +453,7 @@ impl Core {
             guest: parts.guest,
             limits: parts.limits,
             state_dir: parts.state_dir,
-            next_session: parts.state.next_session_id,
+            next_session,
             next_git_job: 0,
             sessions,
             messaging: Default::default(),
@@ -515,6 +521,7 @@ impl Core {
     fn housekeeping(&mut self) {
         if self.last_tick.elapsed() >= TICK {
             self.last_tick = Instant::now();
+            self.finish_removals();
             self.expire_finished();
         }
         if self.dirty && self.last_save.elapsed() >= SAVE_DEBOUNCE {
@@ -638,6 +645,7 @@ impl Core {
                             FEATURE_MESSAGING_V1.into(),
                             FEATURE_WORKTREE_QUEUE_V1.into(),
                             FEATURE_DEPENDENCIES_V1.into(),
+                            FEATURE_RECOVERY_V1.into(),
                         ],
                     },
                 );
@@ -733,6 +741,7 @@ impl Core {
             }
             ClientMsg::Restart { session } => self.restart(id, session),
             ClientMsg::ScreenText { session, lines } => self.screen_text(id, session, lines),
+            ClientMsg::Recovery(action) => self.recovery_request(id, action),
             ClientMsg::WorktreeQueue {
                 parent,
                 branch,
@@ -826,6 +835,9 @@ impl Core {
         (tracks, rules): (Vec<SessionSpec>, Option<Vec<TrackRule>>),
     ) {
         let bad = |message: &str| err(ErrorCode::BadRequest, message);
+        if let Err(e) = self.history.available() {
+            return self.deliver(client, bad(&e));
+        }
         if self.shutdown_deadline.is_some() || !self.session_running(parent) {
             return self.deliver(client, bad("worktrees require a running parent"));
         }
@@ -885,6 +897,9 @@ impl Core {
             return self.unknown_session(client, parent);
         }
         let bad = |message: &str| err(ErrorCode::BadRequest, message);
+        if self.history.clearing(parent) {
+            return self.deliver(client, bad("queue clear in progress"));
+        }
         if let Some(prep) = self
             .sessions
             .get_mut(&parent)
@@ -933,6 +948,12 @@ impl Core {
                 if self.queues.get(&parent).is_some_and(TaskQueue::has_active) {
                     return self.deliver(client, bad("the queue still has active sessions"));
                 }
+                if let Some(task) = self.queues.get(&parent).and_then(TaskQueue::task_id) {
+                    if let Err(e) = self.history.forget(task, client, Some(parent)) {
+                        self.deliver(client, bad(&e));
+                    }
+                    return;
+                }
                 self.queues.remove(&parent);
                 if let Some(s) = self.sessions.get_mut(&parent) {
                     s.preview = None;
@@ -964,6 +985,12 @@ impl Core {
         recheck: Option<(String, String)>,
     ) {
         if let Some((name, revision)) = recheck {
+            if self.history.clearing(parent) {
+                return self.deliver(
+                    client,
+                    err(ErrorCode::BadRequest, "queue clear in progress"),
+                );
+            }
             let Some(q) = self.queues.get_mut(&parent) else {
                 return self.deliver(client, err(ErrorCode::BadRequest, "no active queue"));
             };
@@ -981,6 +1008,7 @@ impl Core {
     }
 
     fn queue_pump(&mut self, parent: SessionId) {
+        self.checkpoint(parent);
         while self.shutdown_deadline.is_none() && self.session_running(parent) {
             let Some(q) = self.queues.get_mut(&parent) else {
                 return;
@@ -1004,13 +1032,29 @@ impl Core {
             .sessions
             .get(&parent)
             .and_then(|s| s.info.group.clone());
-        let launched = self.spawn_session(None, spec, None);
+        // The core allocates session IDs serially. Reserve the next one in the intent
+        // before the spawn thread can give a command to the backend.
+        let Some(q) = self.queues.get_mut(&parent) else {
+            return;
+        };
+        q.launched(index, SessionId(self.next_session));
+        let receipt = match self.history.record(q) {
+            Ok(Some(r)) => Some(r),
+            Ok(None) if q.task_id().is_none() => None,
+            _ => {
+                q.launch_failed(index);
+                self.checkpoint(parent);
+                return;
+            }
+        };
+        let launched = self.spawn_session(None, spec, None, receipt);
         if let Some(q) = self.queues.get_mut(&parent) {
             match launched {
                 Ok(session) => q.launched(index, session),
                 Err(e) => {
                     hlog!("queue of session {}: cannot launch: {e:?}", parent.0);
                     q.launch_failed(index);
+                    self.checkpoint(parent);
                 }
             }
         }
@@ -1272,7 +1316,7 @@ impl Core {
     // ----- requests ---------------------------------------------------------------------
 
     fn spawn(&mut self, client: ClientId, spec: SessionSpec) {
-        if let Err((code, message)) = self.spawn_session(Some(client), spec, None) {
+        if let Err((code, message)) = self.spawn_session(Some(client), spec, None, None) {
             self.deliver(client, err(code, message));
         }
     }
@@ -1338,7 +1382,7 @@ impl Core {
             session_label(&s.info),
             self.client_name(client)
         );
-        if let Err((code, message)) = self.spawn_session(Some(client), spec, Some(old)) {
+        if let Err((code, message)) = self.spawn_session(Some(client), spec, Some(old), None) {
             self.deliver(client, err(code, message));
         }
     }
@@ -1350,6 +1394,7 @@ impl Core {
         requester: Option<ClientId>,
         mut spec: SessionSpec,
         replaces: Option<SessionId>,
+        receipt: Option<Receipt>,
     ) -> Result<SessionId, (ErrorCode, String)> {
         fn failure(code: ErrorCode, message: impl Into<String>) -> (ErrorCode, String) {
             (code, message.into())
@@ -1466,7 +1511,14 @@ impl Core {
         let worker = thread::Builder::new()
             .name(format!("menel-spawn-{}", id.0))
             .spawn(move || {
-                let result = backend.spawn(id, &spec, events);
+                let result = (|| {
+                    if let Some(saved) = receipt {
+                        saved
+                            .recv()
+                            .map_err(|_| io::Error::other("recovery writer stopped"))??;
+                    }
+                    backend.spawn(id, &spec, events)
+                })();
                 let _ = cmd_tx.send(Cmd::SpawnDone {
                     session: id,
                     result,
@@ -1485,10 +1537,12 @@ impl Core {
     /// The spawn of `id` failed after its worker started.
     fn spawn_failed(&mut self, id: SessionId, requester: Option<ClientId>, e: &io::Error) {
         self.sessions.remove(&id);
-        for q in self.queues.values_mut() {
-            if q.spawn_failed(id) {
-                break;
-            }
+        if let Some(parent) = self
+            .queues
+            .iter_mut()
+            .find_map(|(p, q)| q.spawn_failed(id).then_some(*p))
+        {
+            self.checkpoint(parent);
         }
         if let Some(client) = requester {
             self.deliver(client, err(ErrorCode::SpawnFailed, e.to_string()));
@@ -1538,8 +1592,11 @@ impl Core {
                 }
                 s.io = Some(Io { tx, handle });
                 let info = s.info.clone();
-                for q in self.queues.values_mut() {
+                if let Some(parent) = info.parent
+                    && let Some(q) = self.queues.get_mut(&parent)
+                {
                     q.running(id);
+                    self.checkpoint(parent);
                 }
                 self.broadcast(HostMsg::SessionCreated(info));
                 if let Some(old) = boot.replaces {
@@ -1826,6 +1883,7 @@ impl Core {
 
     /// The leader of `id` is gone: record the final state and tell everyone.
     fn finish(&mut self, id: SessionId, end: End) {
+        self.history.pending.retain(|_, owner| *owner != id);
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -2021,6 +2079,12 @@ impl Core {
                     self.deliver(c, no_branches(id));
                 }
             }
+            Job::Recover {
+                client,
+                task,
+                folder,
+                ..
+            } => self.recovered(id, client, task, folder, Err(error.message)),
             Job::Verify { index, .. } => {
                 if let Some(q) = self.queues.get_mut(&id) {
                     q.verified(index, Err(error.message));
@@ -2058,6 +2122,15 @@ impl Core {
             return;
         }
         match (request, outcome) {
+            (
+                Job::Recover {
+                    client,
+                    task,
+                    folder,
+                    ..
+                },
+                Outcome::Verified(result),
+            ) => self.recovered(id, client, task, folder, result),
             (Job::Verify { index, .. }, Outcome::Verified(result)) => {
                 if self.shutdown_deadline.is_none() && self.session_running(id) {
                     if let Some(spec) = self
@@ -2104,6 +2177,7 @@ impl Core {
                         }
                         let mut queue = queue.ok_or_else(|| failed("queue reservation lost"))?;
                         queue.bind_worktrees(&plan).map_err(|e| failed(&e))?;
+                        self.history.register(&mut queue).map_err(|e| failed(&e))?;
                         self.queues.insert(id, queue);
                         self.queue_pump(id);
                         Ok(plan)

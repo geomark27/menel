@@ -1,5 +1,7 @@
 //! `queue`: the tracks of a flat `menel.toml`, run by the host under a parent session.
 
+mod recovery;
+
 use std::time::{Duration, Instant};
 
 use menel_ipc::msg::{
@@ -19,6 +21,7 @@ const RECEIPT_WAIT: Duration = Duration::from_secs(5);
 pub(crate) fn cmd_queue(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     let (sub, rest) = args.split_first().ok_or_else(unknown_subcommand)?;
     match sub.as_str() {
+        "history" | "recover" | "discard" => recovery::run(host, sub, rest, io),
         "dependencies" | "recheck" => dependencies(host, sub, rest, io),
         "start" => cmd_start(host, rest, io),
         "status" => cmd_control(host, rest, QueueAction::Status, io),
@@ -31,7 +34,7 @@ pub(crate) fn cmd_queue(host: &str, args: &[String], io: &mut Io) -> Result<(), 
 
 fn unknown_subcommand() -> CliError {
     CliError::usage(
-        "`queue` needs the subcommand start, status, dependencies, recheck, pause, resume or clear; see `menel-cli queue --help`",
+        "`queue` needs the subcommand start, status, dependencies, recheck, history, recover, discard, pause, resume or clear; see `menel-cli queue --help`",
     )
 }
 

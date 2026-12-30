@@ -46,6 +46,59 @@ pub const FEATURE_WORKTREE_QUEUE_V1: &str = "worktree-queue-v1";
 /// Checked dependencies in Git-backed queues (ADR-0026, C2).
 pub const FEATURE_DEPENDENCIES_V1: &str = "dependencies-v1";
 
+/// Supervised recovery of worktree queues (ADR-0030).
+pub const FEATURE_RECOVERY_V1: &str = "queue-recovery-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRecord {
+    pub id: u64,
+    pub parent: SessionId,
+    pub kind: SessionKind,
+    pub plan: GitPlan,
+    pub jobs: u16,
+    pub fingerprint: String,
+    pub tracks: Vec<SavedTrack>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTrack {
+    pub name: String,
+    pub depends_on: Vec<String>,
+    pub revision: String,
+    pub phase: String,
+    pub worker: Option<SessionId>,
+    pub check: Option<SessionId>,
+    pub state: QueueState,
+    pub attempts: u32,
+}
+
+impl SavedTrack {
+    /// An inactive task needs review when this attempt has no confirmed outcome.
+    pub fn interrupted(&self) -> bool {
+        match (self.state, self.phase.as_str()) {
+            (QueueState::Booting | QueueState::Running, _) | (QueueState::Pending, "confirm") => {
+                true
+            }
+            (QueueState::Pending, "check") => self.check.is_some() || self.attempts > 1,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryAction {
+    History,
+    Discard {
+        id: u64,
+    },
+    Recover {
+        id: u64,
+        parent: SessionId,
+        tracks: Vec<SessionSpec>,
+        rules: Vec<TrackRule>,
+        ack_interrupted: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyStatus {
     pub track: QueueTrack,
@@ -457,6 +510,7 @@ pub enum ClientMsg {
         /// An explicit check retry at a reviewed commit. None only reads status.
         recheck: Option<(String, String)>,
     },
+    Recovery(RecoveryAction),
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -579,6 +633,9 @@ pub enum HostMsg {
         jobs: u16,
         paused: bool,
         tracks: Vec<DependencyStatus>,
+    },
+    Recovery {
+        tasks: Vec<(bool, RecoveryRecord)>,
     },
 }
 

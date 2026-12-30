@@ -13,15 +13,39 @@ pub(super) enum Phase {
     Verified,
 }
 
+impl Phase {
+    /// The wire and recovery-record spelling.
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Check => "check",
+            Self::Confirm => "confirm",
+            Self::Verified => "verified",
+        }
+    }
+
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        [Self::Worker, Self::Check, Self::Confirm, Self::Verified]
+            .into_iter()
+            .find(|p| p.name() == name)
+    }
+}
+
 #[derive(PartialEq, Eq, Default)]
 pub(super) struct Gate {
-    rule: TrackRule,
-    deps: Vec<usize>,
-    input: Option<Input>,
-    phase: Phase,
-    worker: Option<SessionId>,
+    pub(super) rule: TrackRule,
+    pub(super) deps: Vec<usize>,
+    pub(super) input: Option<Input>,
+    pub(super) phase: Phase,
+    /// The worker's session once a check follows it; what `Dependencies` reports.
+    pub(super) worker: Option<SessionId>,
     check: Option<SessionSpec>,
-    reason: Option<String>,
+    pub(super) reason: Option<String>,
+    /// Last launched sessions, kept across `recheck` and failed spawns for recovery.
+    pub(super) worker_id: Option<SessionId>,
+    pub(super) check_id: Option<SessionId>,
+    /// Worker and check dispatches, counted before the spawn so that an interrupted one shows.
+    pub(super) attempts: u32,
 }
 
 impl TaskQueue {
@@ -137,6 +161,7 @@ impl TaskQueue {
         }?;
         t.state = QueueState::Booting;
         t.session = None;
+        t.gate.attempts = t.gate.attempts.saturating_add(1);
         let inputs: Vec<_> = self.tracks[i]
             .gate
             .deps
@@ -218,12 +243,7 @@ impl TaskQueue {
                 let phase = if self.verifying == Some(i) {
                     "verifying"
                 } else {
-                    match gate.phase {
-                        Phase::Worker => "worker",
-                        Phase::Check => "check",
-                        Phase::Confirm => "confirm",
-                        Phase::Verified => "verified",
-                    }
+                    gate.phase.name()
                 };
                 DependencyStatus {
                     track: QueueTrack {

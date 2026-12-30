@@ -29,6 +29,12 @@ pub(crate) enum Job {
         client: ClientId,
         branch: String,
     },
+    Recover {
+        client: ClientId,
+        task: u64,
+        folder: String,
+        inputs: Vec<super::verify::Input>,
+    },
     Verify {
         index: usize,
         inputs: Vec<super::verify::Input>,
@@ -71,6 +77,15 @@ pub(crate) fn execute(handle: &dyn SessionHandle, cwd: &str, job: &Job) -> Outco
         })
     };
     match job {
+        Job::Recover { inputs, .. } => Outcome::Verified((|| {
+            let current = run::status(&exec)
+                .map_err(|e| e.message)?
+                .ok_or("parent is outside the repository")?;
+            if current.linked || inputs.first().is_none_or(|p| p.path != current.root) {
+                return Err("select a parent in the original primary checkout".into());
+            }
+            super::verify::verify(&exec, inputs)
+        })()),
         Job::Verify { inputs, .. } => Outcome::Verified(super::verify::verify(&exec, inputs)),
         Job::Prepare {
             branch,

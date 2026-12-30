@@ -35,6 +35,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0027](0027-agent-reports.md) | Local agent status reports | Proposed | M5 (P3) |
 | [0028](0028-host-queue.md) | A bounded queue of child sessions | Proposed | M5 |
 | [0029](0029-agent-messaging.md) | Local messaging between agents under developer control | Proposed | M5 (C0) |
+| [0030](0030-queue-recovery.md) | Supervised recovery of worktree queues | Proposed | M5 (C3) |
 
 ## Template
 

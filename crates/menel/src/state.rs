@@ -621,6 +621,7 @@ impl State {
             HostMsg::ScreenText { .. }
             | HostMsg::AgentReportAccepted { .. }
             | HostMsg::Messaging(_)
+            | HostMsg::Recovery { .. }
             | HostMsg::Dependencies { .. }
             | HostMsg::WorktreeQueue { .. }
             | HostMsg::QueueStatus { .. } => {}
