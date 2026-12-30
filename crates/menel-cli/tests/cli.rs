@@ -1596,3 +1596,230 @@ fn queue_worktrees_require_the_reviewed_commands_even_at_the_same_commit() {
     assert_eq!(start().code, 1, "a failed attempt consumes its preview");
     assert_eq!(repo.snapshot(&host), before);
 }
+
+/// `(name, depends_on, check)`
+type DepTrack<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+
+const CHECK: &[&str] = &["git", "status"];
+
+/// Commits a plan of shell tracks, in file order.
+fn plan_deps(repo: &TrackRepo, tracks: &[DepTrack]) {
+    let mut plan = String::from("[workspace]\nname = \"demo\"\n");
+    for (name, deps, check) in tracks {
+        let command = [shell()];
+        plan.push_str(&format!(
+            "\n[[session]]\nname = \"{name}\"\ncommand = {command:?}\n"
+        ));
+        if !deps.is_empty() {
+            plan.push_str(&format!("depends_on = {deps:?}\n"));
+        }
+        if !check.is_empty() {
+            plan.push_str(&format!("check = {check:?}\n"));
+        }
+    }
+    std::fs::write(repo.root().join("menel.toml"), plan).unwrap();
+    repo.commit("dependencies");
+}
+
+/// Previews and starts the committed plan; returns the parent session.
+fn start_deps(repo: &TrackRepo, host: &Host) -> String {
+    let parent = repo.lead(host);
+    for at in [None, Some(repo.head())] {
+        let o = repo.queue_start(host, &parent, at.as_deref());
+        assert_eq!(o.code, 0, "{}", o.err);
+    }
+    parent
+}
+
+fn deps_until(
+    host: &Host,
+    parent: &str,
+    ready: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let o = host.cli(&["queue", "dependencies", "--parent", parent, "--json"]);
+        assert_eq!(o.code, 0, "{}", o.err);
+        let v = wait_json(&o);
+        if ready(&v) {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "dependencies stuck at {v}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn exit_worker(host: &Host, track: &serde_json::Value) {
+    let id = track["session"].as_u64().unwrap().to_string();
+    let o = host.cli(&["send", &id, "exit 0\\r"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+}
+
+fn assert_unlaunched(track: &serde_json::Value) {
+    assert_eq!(track["state"], "pending", "{track}");
+    assert!(track["session"].is_null(), "{track}");
+}
+
+/// The queue is paused on track `index`, and `resume` launches nothing.
+fn assert_stays_blocked(host: &Host, parent: &str, index: usize) {
+    let sessions = ls_rows(host).len();
+    let o = host.cli(&["queue", "resume", "--parent", parent]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    // Absence of a launch has no event to wait for.
+    thread::sleep(Duration::from_millis(500));
+    let v = deps_until(host, parent, |_| true);
+    assert_unlaunched(&v["tracks"][index]);
+    assert_eq!(ls_rows(host).len(), sessions, "{v}");
+}
+
+#[test]
+fn queue_dependency_waits_for_the_check_then_launches() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("dep-ok");
+    // The dependent comes first: file order must not decide what runs.
+    plan_deps(&repo, &[("web", &["api"], &[]), ("api", &[], CHECK)]);
+    let base = repo.head();
+    let parent = start_deps(&repo, &host);
+    let up = host.cli(&["up", repo.root().to_str().unwrap(), "--dry-run"]);
+    assert_ne!(up.code, 0, "up must refuse a dependency plan");
+    let flat = host.cli(&[
+        "queue",
+        "start",
+        repo.root().to_str().unwrap(),
+        "--jobs",
+        "2",
+        "--parent",
+        &parent,
+        "--dry-run",
+    ]);
+    assert_ne!(flat.code, 0, "flat queues must refuse a dependency plan");
+
+    let v = deps_until(&host, &parent, |v| v["tracks"][1]["state"] == "running");
+    assert_unlaunched(&v["tracks"][0]);
+    assert_eq!(v["tracks"][0]["depends_on"], serde_json::json!(["api"]));
+    assert_eq!(v["tracks"][0]["waiting_for"], serde_json::json!(["api"]));
+    exit_worker(&host, &v["tracks"][1]);
+
+    let v = deps_until(&host, &parent, |v| {
+        let launched = !v["tracks"][0]["session"].is_null();
+        assert!(!launched || v["tracks"][1]["state"] == "succeeded", "{v}");
+        v["tracks"][0]["state"] == "running"
+    });
+    let api = &v["tracks"][1];
+    assert_eq!(api["revision"], base.as_str(), "{v}");
+    assert!(api["check_session"].is_u64(), "{v}");
+    assert_ne!(api["check_session"], api["session"], "{v}");
+    let rows = ls_rows(&host);
+    let check = rows.iter().find(|r| r["id"] == api["check_session"]);
+    let check = check.unwrap_or_else(|| panic!("no check session in {rows:?}"));
+    assert_eq!(check["parent"].to_string(), parent, "{check}");
+    assert_eq!(
+        canonical(check["cwd"].as_str().unwrap()),
+        canonical(repo.trees().join("demo-agent-2"))
+    );
+}
+
+#[test]
+fn queue_dependency_blocks_on_a_failed_check_or_a_dirty_producer() {
+    let failing: &[&str] = &["git", "rev-parse", "--verify", "unknown"];
+    for (check, dirty) in [(failing, false), (CHECK, true)] {
+        let Some(repo) = TrackRepo::new() else { return };
+        let host = Host::start("dep-fail");
+        plan_deps(&repo, &[("api", &[], check), ("web", &["api"], &[])]);
+        let parent = start_deps(&repo, &host);
+        let v = deps_until(&host, &parent, |v| v["tracks"][0]["state"] == "running");
+        if dirty {
+            let file = repo.trees().join("demo-agent-1").join("untracked.txt");
+            std::fs::write(file, "unreviewed\n").unwrap();
+        }
+        exit_worker(&host, &v["tracks"][0]);
+        let v = deps_until(&host, &parent, |v| {
+            v["tracks"][0]["state"] == "failed" && v["paused"] == true
+        });
+        assert!(dirty || v["tracks"][0]["check_session"].is_u64(), "{v}");
+        assert_unlaunched(&v["tracks"][1]);
+        assert_stays_blocked(&host, &parent, 1);
+    }
+}
+
+#[test]
+fn queue_dependency_blocks_on_a_stale_input() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("dep-stale");
+    let web: DepTrack = ("web", &["api", "db"], &[]);
+    plan_deps(&repo, &[("api", &[], CHECK), ("db", &[], CHECK), web]);
+    let parent = start_deps(&repo, &host);
+    let v = deps_until(&host, &parent, |v| {
+        v["tracks"][0]["state"] == "running" && v["tracks"][1]["state"] == "running"
+    });
+    exit_worker(&host, &v["tracks"][0]);
+    let v = deps_until(&host, &parent, |v| v["tracks"][0]["state"] == "succeeded");
+    assert_eq!(v["tracks"][2]["waiting_for"], serde_json::json!(["db"]));
+
+    // Move the verified revision while the dependent still waits for `db`.
+    let tree = repo.trees().join("demo-agent-1");
+    git_in(&tree, &["commit", "-q", "--allow-empty", "-m", "drift"]);
+    exit_worker(&host, &v["tracks"][1]);
+    let v = deps_until(&host, &parent, |v| {
+        v["tracks"][1]["state"] == "succeeded" && v["paused"] == true
+    });
+    assert_unlaunched(&v["tracks"][2]);
+    assert!(
+        v["tracks"][2]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("revision")
+    );
+    assert_stays_blocked(&host, &parent, 2);
+
+    // A new commit needs a new check. Keep the successful worker and the other input.
+    deps_until(&host, &parent, |v| v["paused"] == true);
+    let revision = git_in(&tree, &["rev-parse", "HEAD"]);
+    let recheck = |sha: &str| {
+        host.cli(&[
+            "queue", "recheck", "api", "--at", sha, "--parent", &parent, "--json",
+        ])
+    };
+    assert_ne!(recheck(&revision[..8]).code, 0);
+    let retry = recheck(&revision);
+    assert_eq!(retry.code, 0, "{}", retry.err);
+    assert_eq!(wait_json(&retry)["paused"], true);
+    let resume = host.cli(&["queue", "resume", "--parent", &parent]);
+    assert_eq!(resume.code, 0, "{}", resume.err);
+    let after = deps_until(&host, &parent, |v| v["tracks"][2]["state"] == "running");
+    assert_eq!(after["tracks"][0]["revision"], revision);
+    assert_eq!(after["tracks"][0]["session"], v["tracks"][0]["session"]);
+    assert_ne!(
+        after["tracks"][0]["check_session"],
+        v["tracks"][0]["check_session"]
+    );
+    assert_ne!(recheck(&revision).code, 0, "consumer has already started");
+}
+
+#[test]
+fn queue_dependency_cycles_and_unchecked_prerequisites_change_nothing() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("dep-cycle");
+    let parent = repo.lead(&host);
+    // The same fields are accepted when valid, so the refusals below are about the graph.
+    plan_deps(&repo, &[("api", &[], CHECK), ("web", &["api"], &[])]);
+    let o = repo.queue_start(&host, &parent, None);
+    assert_eq!(o.code, 0, "{}", o.err);
+
+    let bad: [&[DepTrack]; 3] = [
+        &[("api", &["api"], CHECK)],
+        &[("api", &["web"], CHECK), ("web", &["api"], CHECK)],
+        &[("api", &[], &[]), ("web", &["api"], &[])],
+    ];
+    for tracks in bad {
+        plan_deps(&repo, tracks);
+        let before = repo.snapshot(&host);
+        let head = repo.head();
+        for at in [None, Some(head.as_str())] {
+            let o = repo.queue_start(&host, &parent, at);
+            assert_ne!(o.code, 0, "{tracks:?}: {}", o.text());
+            assert!(o.out.is_empty(), "{}", o.text());
+            assert_eq!(repo.snapshot(&host), before, "{tracks:?}");
+        }
+    }
+}

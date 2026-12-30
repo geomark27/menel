@@ -46,9 +46,10 @@ See [Run a queue](guide/alpha.md#run-a-queue-of-child-sessions).
 
 ### Constellation after P3
 
-C0 [local messaging](guide/agent-messaging.md) and C1
-[worktree queues](guide/alpha.md#prepare-a-worktree-per-track) are in validation.
-C2–C7 remain proposed. [ADR-0026](adr/0026-native-orchestration.md#delivery-and-acceptance)
+C0 [local messaging](guide/agent-messaging.md), C1
+[worktree queues](guide/alpha.md#prepare-a-worktree-per-track) and C2
+[dependency scheduling](guide/alpha.md#schedule-tracks-with-dependencies) are in validation.
+C3–C7 remain proposed. [ADR-0026](adr/0026-native-orchestration.md#delivery-and-acceptance)
 defines their acceptance scenarios. Developers can use messaging independently and
 retain control over launches, permissions, integration and publication.
 
@@ -56,7 +57,7 @@ retain control over launches, permissions, integration and publication.
 | --- | --- |
 | [C0](adr/0029-agent-messaging.md) | Direct and group messages with explicit permissions, receipts and replies |
 | [C1](guide/alpha.md#prepare-a-worktree-per-track) | Parent branch and isolated worktrees for visible child sessions |
-| C2 | Dependency scheduling based on verified prerequisites |
+| [C2](guide/alpha.md#schedule-tracks-with-dependencies) | Dependency scheduling based on verified prerequisites |
 | C3 | Durable task state and supervised recovery after host restart |
 | C4 | Provider and model selection within resource and cost limits |
 | C5 | Developer-led integration and one validated handoff |

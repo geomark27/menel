@@ -1,5 +1,8 @@
-//! Bounded FIFO of sessions to run under a parent session. Pure bookkeeping: the core spawns the
+//! Bounded queue of eligible sessions to run under a parent session. Pure bookkeeping: the core spawns the
 //! sessions and reports how they end.
+
+mod dependencies;
+use dependencies::Gate;
 
 use std::collections::HashSet;
 
@@ -11,8 +14,9 @@ use menel_ipc::msg::{
 
 #[derive(PartialEq, Eq)]
 struct Track {
+    gate: Gate,
     name: String,
-    /// Taken when the track is launched: a track is never launched twice.
+    /// Taken once. Only the separate check may be retried.
     spec: Option<SessionSpec>,
     session: Option<SessionId>,
     state: QueueState,
@@ -30,6 +34,8 @@ pub(crate) struct TaskQueue {
     /// Set by `Pause` and by any failed track.
     paused: bool,
     tracks: Vec<Track>,
+    graph: bool,
+    verifying: Option<usize>,
 }
 
 impl TaskQueue {
@@ -66,6 +72,7 @@ impl TaskQueue {
             spec.declared = false;
             spec.env.retain(|(k, _)| k != SESSION_ENV);
             tracks.push(Track {
+                gate: Gate::default(),
                 name,
                 spec: Some(spec),
                 session: None,
@@ -75,6 +82,8 @@ impl TaskQueue {
         Ok(Self {
             jobs,
             paused: false,
+            graph: false,
+            verifying: None,
             tracks,
         })
     }
@@ -89,14 +98,20 @@ impl TaskQueue {
             let spec = track.spec.as_mut().ok_or("track already launched")?;
             spec.cwd = Some(tree.path.clone());
         }
+        self.bind_inputs(plan);
         Ok(())
+    }
+
+    fn has_slot(&self) -> bool {
+        !self.paused
+            && self.verifying.is_none()
+            && self.tracks.iter().filter(|t| t.is_active()).count() < usize::from(self.jobs)
     }
 
     /// The next track to launch if a job slot is free, now `Booting`. The caller follows with
     /// [`TaskQueue::launched`] or [`TaskQueue::launch_failed`].
     pub(crate) fn next_launch(&mut self) -> Option<(usize, SessionSpec)> {
-        let active = self.tracks.iter().filter(|t| t.is_active()).count();
-        if self.paused || active >= usize::from(self.jobs) {
+        if self.graph || !self.has_slot() {
             return None;
         }
         let (index, track) = self
@@ -151,7 +166,7 @@ impl TaskQueue {
             return false;
         };
         if success {
-            t.state = QueueState::Succeeded;
+            t.succeeded();
         } else {
             t.state = QueueState::Failed;
             self.paused = true;
@@ -169,7 +184,7 @@ impl TaskQueue {
     }
 
     pub(crate) fn has_active(&self) -> bool {
-        self.tracks.iter().any(Track::is_active)
+        self.verifying.is_some() || self.tracks.iter().any(Track::is_active)
     }
 
     pub(crate) fn status(&self, parent: SessionId) -> HostMsg {
@@ -275,6 +290,73 @@ mod tests {
         assert_eq!(
             states(&q),
             [QueueState::Failed, QueueState::Failed, QueueState::Booting]
+        );
+    }
+
+    #[test]
+    fn dependency_checks_hold_slots_and_export_only_verified_inputs() {
+        use menel_ipc::msg::{GitPlan, GitPlanTrack, TrackRule};
+        let mut q = TaskQueue::new(PARENT, 1, vec![spec("api"), spec("web")]).unwrap();
+        q.configure(vec![
+            TrackRule {
+                check: vec!["test-api".into()],
+                ..Default::default()
+            },
+            TrackRule {
+                depends_on: vec!["api".into()],
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+        let plan = GitPlan {
+            root: "/repo".into(),
+            branch: "parent".into(),
+            base: "a".repeat(40),
+            tracks: ["api", "web"]
+                .into_iter()
+                .map(|name| GitPlanTrack {
+                    branch: name.into(),
+                    path: format!("/{name}"),
+                })
+                .collect(),
+        };
+        q.bind_worktrees(&plan).unwrap();
+        let (api, _) = q.verification().unwrap();
+        q.pause();
+        assert!(q.verified(api, Ok(())).is_none());
+        q.resume();
+        assert_eq!(q.verification().unwrap().0, api);
+        assert_eq!(q.verified(api, Ok(())).unwrap().name, "api");
+        q.launched(api, SessionId(2));
+        assert!(q.ended(SessionId(2), true));
+        assert_eq!(q.verification().unwrap().0, api);
+        assert_eq!(q.verified(api, Ok(())).unwrap().program, "test-api");
+        q.launched(api, SessionId(3));
+        assert!(q.verification().is_none());
+        assert!(q.ended(SessionId(3), true));
+        assert_eq!(q.verification().unwrap().0, api);
+        assert!(q.verified(api, Err("dirty".into())).is_none());
+        q.resume();
+        assert!(q.verification().is_none());
+        q.recheck("api", plan.base.clone()).unwrap();
+        assert_eq!(q.verification().unwrap().0, api);
+        assert_eq!(q.verified(api, Ok(())).unwrap().program, "test-api");
+        q.launched(api, SessionId(4));
+        assert!(q.ended(SessionId(4), true));
+        assert_eq!(q.verification().unwrap().0, api);
+        assert!(q.verified(api, Ok(())).is_none());
+        let (web, inputs) = q.verification().unwrap();
+        assert_eq!(inputs.len(), 2);
+        let worker = q.verified(web, Ok(())).unwrap();
+        let (_, json) = worker
+            .env
+            .iter()
+            .find(|(k, _)| k == "MENEL_INPUTS")
+            .unwrap();
+        let values: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            values,
+            serde_json::json!([{"name":"api","branch":"api","path":"/api","revision":plan.base}])
         );
     }
 }

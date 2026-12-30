@@ -38,9 +38,23 @@ launching. On failure preserve partial work and report it to the requester. Only
 verified set of worktrees enters the scheduler. Ordinary queue starts keep their
 existing semantics. See the [CLI workflow](../guide/alpha.md#prepare-a-worktree-per-track).
 
+### Checked dependencies (C2)
+
+Opt in with session rules in a worktree plan. Use separate `dependencies-v1`
+requests and replies so older hosts cannot silently drop constraints. Validate
+the graph in the loader and again in the host. Include checks and edges in the
+preview comparison. Schedule eligible tracks in declaration order. A check is
+a visible session with its own exit status and consumes a normal queue slot.
+
+Verify Git inputs through the per-session Git worker. Revalidate the entire
+prerequisite chain before dispatch and after checks. Keep reviewed revisions
+and the worker and check identities in memory. A new revision needs an explicit
+recheck before any consumer has started. Preserve pauses and reject changes to
+inputs already consumed. See [dependency controls](../guide/alpha.md#schedule-tracks-with-dependencies).
+
 ## Consequences
 
-Use dedicated flat plans of finite commands. Nested plans, dependency scheduling, durable
+Use dedicated flat plans of finite commands. Nested plans, durable
 recovery after host restart and integration remain future steps.
 A successful exit only releases capacity. It does not authorize integration or publication.
 
@@ -51,5 +65,4 @@ Starting deferred commands on ordinary workspace open would change existing beha
 
 ## Revisit if
 
-Revisit queue identity and persistence before supporting host restarts, retries or plans
-with dependencies.
+Revisit queue identity and persistence before supporting host restarts or worker retries.

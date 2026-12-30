@@ -262,6 +262,55 @@ retrying. Closing the CLI does not cancel Git. MENEL preserves partial changes.
 Clearing the queue leaves branches and worktrees intact. Review and integrate the
 tracks into the parent yourself. Only the parent needs a final review against the base.
 
+### Schedule tracks with dependencies
+
+Use a host and CLI with `dependencies-v1`. Start with the
+[three-track example](../../examples/dependencies/menel.toml) and a clean primary
+checkout. Adapt the shell to the parent as described above. Replace 42 with its ID.
+Preview first, then replace `FULL_COMMIT` with the full `base` from that preview.
+
+```sh
+menel-cli queue start examples/dependencies --parent 42 --jobs 2 --branch feature/demo --dry-run --json
+menel-cli queue start examples/dependencies --parent 42 --jobs 2 --branch feature/demo --at FULL_COMMIT
+menel-cli queue dependencies --parent 42 --json
+```
+
+The example declares `review` first. Its `depends_on = ["api", "web"]` lets the two
+producers run in parallel and holds `review` until both pass. Use a flat list of
+sessions. Each prerequisite must declare a nonempty `check` argument array. Choose
+a check that actually validates the work, such as `check = ["cargo", "test"]`.
+The Git commands in the example only demonstrate scheduling. A cycle, self-reference,
+duplicate edge or missing prerequisite fails before Git setup. Ordinary queues,
+`up` and the workspace editor reject these fields.
+
+After a worker exits successfully, its check runs as a separate visible child
+in the same worktree, with the same environment. Both workers and checks count
+toward `--jobs`. Interactive agents must exit to release a slot. A message or
+agent status alone never releases a dependent.
+
+MENEL checks the worktree root, branch, full commit and clean status before a
+launch and again after a check. This includes transitive prerequisites. The initial
+revision is the reviewed base. Each session gets `MENEL_INPUTS`, a JSON array of
+its direct inputs with `name`, `path`, `branch` and `revision`. Consumers can read
+those worktrees or inspect the recorded commits. Their own checkout stays isolated.
+MENEL never merges inputs automatically. Avoid editing verified worktrees during
+the run. Git inspection cannot prevent another process from writing later.
+
+Use `queue dependencies` to see worker and check IDs, phase, revision, outstanding
+prerequisites and failure reasons. A failure pauses new launches. Resuming alone
+cannot turn a failed check into a pass. If an agent changed files, inspect them
+and commit the changes you approve in that track. Use the complete lowercase
+commit ID from that worktree for `REVIEWED_COMMIT`.
+
+```sh
+menel-cli queue recheck api --parent 42 --at REVIEWED_COMMIT
+menel-cli queue resume --parent 42
+```
+
+Recheck schedules only the original check. A paused queue stays paused until
+resumed. A failed worker needs a new plan. Once a consumer starts, MENEL refuses
+to change its inputs. Queue state and evidence are local to the running host.
+
 ### Mission Control and attention
 
 Press Ctrl+Shift+P and choose **Mission Control**. Filter by project, session, agent or
