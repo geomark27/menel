@@ -23,8 +23,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use menel_ipc::msg::{
-    ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
-    WSL_LOGIN_SHELL,
+    ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size, TrackRule,
+    WSL_LOGIN_SHELL, validate_dependencies,
 };
 use serde::Deserialize;
 
@@ -125,6 +125,8 @@ struct RawSession {
     agent: Option<String>,
     worktree: Option<toml::Value>,
     budget: Option<toml::Value>,
+    depends_on: Option<Vec<String>>,
+    check: Option<Vec<String>>,
 }
 
 // ----- public model --------------------------------------------------------------------------
@@ -155,6 +157,8 @@ pub struct Workspace {
     /// `workspace.color`, copied into every declared session.
     pub color: Option<ProjectColor>,
     sessions: Vec<SessionDef>,
+    /// One per session, in file order; all empty unless read by [`Workspace::load_queue`].
+    rules: Vec<TrackRule>,
 }
 
 /// A declared session resolved to what the host needs.
@@ -244,19 +248,36 @@ impl Workspace {
     }
 
     /// Reads and validates the file at `path`. Returns the workspace and warnings (keys that are
-    /// accepted but only implemented in M5).
+    /// accepted but only implemented in M5). Rejects `depends_on` and `check`, so that only a
+    /// queue, which honours them, can start such a file.
     pub fn load(path: &Path) -> Result<(Workspace, Vec<String>), WorkspaceError> {
-        let text = std::fs::read_to_string(path).map_err(|e| WorkspaceError::Io {
-            path: path.to_path_buf(),
-            msg: e.to_string(),
-        })?;
-        Self::parse(&text, path, &parent_dir(path))
+        Self::parse(&read(path)?, path, &parent_dir(path))
+    }
+
+    /// [`Workspace::load`] for queues: also accepts and validates `depends_on` and `check`.
+    pub fn load_queue(path: &Path) -> Result<(Self, Vec<String>), WorkspaceError> {
+        Self::parse_with(&read(path)?, path, &parent_dir(path), true)
+    }
+
+    /// Rules in file order, which is the order of [`Workspace::sessions`] when no session has a
+    /// `parent`.
+    pub fn queue_rules(&self) -> Vec<TrackRule> {
+        self.rules.clone()
     }
 
     fn parse(
         text: &str,
         path: &Path,
         dir: &Path,
+    ) -> Result<(Workspace, Vec<String>), WorkspaceError> {
+        Self::parse_with(text, path, dir, false)
+    }
+
+    fn parse_with(
+        text: &str,
+        path: &Path,
+        dir: &Path,
+        queue: bool,
     ) -> Result<(Workspace, Vec<String>), WorkspaceError> {
         let invalid = |msg: String| WorkspaceError::Invalid {
             path: path.to_path_buf(),
@@ -307,6 +328,7 @@ impl Workspace {
             default_shell = d.shell;
         }
         let mut sessions: Vec<SessionDef> = Vec::new();
+        let mut rules = Vec::new();
         for s in raw.session {
             if !valid_name(&s.name) {
                 return Err(invalid(format!(
@@ -336,6 +358,19 @@ impl Workspace {
                 (None, Some(a)) => Some(vec![a]),
                 (None, None) => None,
             };
+            if !queue && (s.depends_on.is_some() || s.check.is_some()) {
+                return Err(invalid(format!(
+                    "session `{}`: `depends_on` and `check` are only accepted by `queue`",
+                    s.name
+                )));
+            }
+            if s.check.as_ref().is_some_and(Vec::is_empty) {
+                return Err(invalid(format!("session `{}`: `check` is empty", s.name)));
+            }
+            rules.push(TrackRule {
+                depends_on: s.depends_on.unwrap_or_default(),
+                check: s.check.unwrap_or_default(),
+            });
             sessions.push(SessionDef {
                 name: s.name,
                 shell: s.shell,
@@ -346,6 +381,10 @@ impl Workspace {
             });
         }
         check_parents(&sessions).map_err(invalid)?;
+        if queue {
+            let names: Vec<String> = sessions.iter().map(|s| s.name.clone()).collect();
+            validate_dependencies(&names, &rules).map_err(invalid)?;
+        }
         Ok((
             Workspace {
                 name,
@@ -353,6 +392,7 @@ impl Workspace {
                 default_shell,
                 color,
                 sessions,
+                rules,
             },
             warnings,
         ))
@@ -437,6 +477,13 @@ impl Workspace {
         }
         out
     }
+}
+
+fn read(path: &Path) -> Result<String, WorkspaceError> {
+    std::fs::read_to_string(path).map_err(|e| WorkspaceError::Io {
+        path: path.to_path_buf(),
+        msg: e.to_string(),
+    })
 }
 
 /// Parent rules: no self parent, parents exist, no cycles.
@@ -656,6 +703,49 @@ pub fn of_workspace<'a>(workspace: &str, all: &'a [SessionInfo]) -> Vec<&'a Sess
         .collect();
     v.sort_by_key(|s| s.id);
     v
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn parse(sessions: &str, queue: bool) -> Result<Workspace, String> {
+        let text = format!("[workspace]\nname = \"t\"\n{sessions}");
+        Workspace::parse_with(&text, Path::new("/p/menel.toml"), Path::new("/p"), queue)
+            .map(|(w, _)| w)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn rules_follow_file_order_and_only_queues_accept_them() {
+        let text = "[[session]]\nname = \"web\"\ndepends_on = [\"api\"]\n\
+                    [[session]]\nname = \"api\"\ncheck = [\"git\", \"status\"]\n";
+        let rules = parse(text, true).unwrap().queue_rules();
+        assert_eq!(rules[0].depends_on, ["api"]);
+        assert!(rules[0].check.is_empty());
+        assert_eq!(rules[1].check, ["git", "status"]);
+        assert!(
+            parse(text, false)
+                .unwrap_err()
+                .contains("only accepted by `queue`")
+        );
+    }
+
+    #[test]
+    fn graph_keys_are_checked_even_when_empty() {
+        for key in ["depends_on", "check"] {
+            let text = format!("[[session]]\nname = \"a\"\n{key} = []\n");
+            assert!(parse(&text, false).is_err(), "{key}");
+        }
+        let empty = "[[session]]\nname = \"a\"\ncheck = []\n";
+        assert!(parse(empty, true).unwrap_err().contains("`check` is empty"));
+        let unknown = "[[session]]\nname = \"a\"\ndepends_on = [\"b\"]\n";
+        assert!(
+            parse(unknown, true)
+                .unwrap_err()
+                .contains("unknown dependency")
+        );
+    }
 }
 
 #[cfg(test)]

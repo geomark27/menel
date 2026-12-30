@@ -8,6 +8,7 @@ pub(crate) mod jobs;
 mod parse;
 mod prepare;
 mod run;
+pub(crate) mod verify;
 
 use parse::{
     classify_failure, git_info, parse_branches, parse_status, parse_toplevel, parse_worktrees,

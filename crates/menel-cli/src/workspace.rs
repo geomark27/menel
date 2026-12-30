@@ -16,7 +16,7 @@ use crate::format::{self, is_active, state_str};
 
 /// A loaded workspace and its sessions resolved for this operating system.
 pub(crate) struct Loaded {
-    ws: Workspace,
+    pub(crate) ws: Workspace,
     pub(crate) declared: Vec<DeclaredSession>,
 }
 
@@ -24,6 +24,10 @@ pub(crate) struct Loaded {
 /// the workspaces folder (default `.`); warnings go to stderr, any failure is a usage error
 /// (exit 2).
 pub(crate) fn load(pos: &[String], io: &mut Io) -> Result<Loaded, CliError> {
+    load_mode(pos, io, false)
+}
+
+pub(crate) fn load_mode(pos: &[String], io: &mut Io, queue: bool) -> Result<Loaded, CliError> {
     let file = match pos.first() {
         Some(arg) => {
             let home = home(std::env::consts::OS, &|k| std::env::var(k).ok());
@@ -32,7 +36,12 @@ pub(crate) fn load(pos: &[String], io: &mut Io) -> Result<Loaded, CliError> {
         None => Workspace::find(std::path::Path::new(".")),
     }
     .map_err(|e| CliError::usage(e.to_string()))?;
-    let (ws, warnings) = Workspace::load(&file).map_err(|e| CliError::usage(e.to_string()))?;
+    let (ws, warnings) = if queue {
+        Workspace::load_queue(&file)
+    } else {
+        Workspace::load(&file)
+    }
+    .map_err(|e| CliError::usage(e.to_string()))?;
     for w in warnings {
         let _ = std::io::Write::write_all(io.err, format!("menel-cli: warning: {w}\n").as_bytes());
     }

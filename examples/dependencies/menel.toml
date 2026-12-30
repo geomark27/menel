@@ -1,0 +1,22 @@
+[workspace]
+name = "dependency-demo"
+
+# For a Windows host with an explicitly named Debian parent, uncomment both lines.
+# [defaults]
+# shell = "wsl:Debian"
+
+# Declared first, launched last. Replace these read-only commands with project checks.
+[[session]]
+name = "review"
+depends_on = ["api", "web"]
+command = ["git", "branch", "--show-current"]
+
+[[session]]
+name = "api"
+command = ["git", "status", "--short"]
+check = ["git", "diff", "--exit-code", "HEAD"]
+
+[[session]]
+name = "web"
+command = ["git", "status", "--short"]
+check = ["git", "rev-parse", "--verify", "HEAD"]

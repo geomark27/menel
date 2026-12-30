@@ -28,11 +28,11 @@ use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
     AgentState, BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1,
-    FEATURE_GIT, FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1, FEATURE_RESTART, FEATURE_SCREEN,
-    FEATURE_WORKTREE_ADD, FEATURE_WORKTREE_QUEUE_V1, HostMsg, MAX_SCREEN_LINES, MessageAction,
-    MetricsScope, PROTOCOL_VERSION, ProjectColor, QueueAction, SessionId, SessionInfo, SessionKind,
-    SessionSpec, SessionState, Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
-    validate_agent_report,
+    FEATURE_DEPENDENCIES_V1, FEATURE_GIT, FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1, FEATURE_RESTART,
+    FEATURE_SCREEN, FEATURE_WORKTREE_ADD, FEATURE_WORKTREE_QUEUE_V1, HostMsg, MAX_SCREEN_LINES,
+    MessageAction, MetricsScope, PROTOCOL_VERSION, ProjectColor, QueueAction, SessionId,
+    SessionInfo, SessionKind, SessionSpec, SessionState, Size, TrackRule, WSL_LOGIN_SHELL,
+    check_group_name, check_session_name, validate_agent_report,
 };
 use menel_ipc::transport::Connection;
 
@@ -637,6 +637,7 @@ impl Core {
                             FEATURE_QUEUE_V1.into(),
                             FEATURE_MESSAGING_V1.into(),
                             FEATURE_WORKTREE_QUEUE_V1.into(),
+                            FEATURE_DEPENDENCIES_V1.into(),
                         ],
                     },
                 );
@@ -738,7 +739,16 @@ impl Core {
                 expected,
                 jobs,
                 tracks,
-            } => self.prepare_queue(id, parent, branch, expected, jobs, tracks),
+            } => self.prepare_queue(id, parent, branch, expected, jobs, (tracks, None)),
+            ClientMsg::DependencyQueue {
+                parent,
+                branch,
+                expected,
+                jobs,
+                tracks,
+                rules,
+            } => self.prepare_queue(id, parent, branch, expected, jobs, (tracks, Some(rules))),
+            ClientMsg::Dependencies { parent, recheck } => self.dependencies(id, parent, recheck),
             ClientMsg::GitWorktreeAdd {
                 session,
                 branch,
@@ -813,7 +823,7 @@ impl Core {
         branch: String,
         expected: Option<String>,
         jobs: u16,
-        tracks: Vec<SessionSpec>,
+        (tracks, rules): (Vec<SessionSpec>, Option<Vec<TrackRule>>),
     ) {
         let bad = |message: &str| err(ErrorCode::BadRequest, message);
         if self.shutdown_deadline.is_some() || !self.session_running(parent) {
@@ -835,10 +845,15 @@ impl Core {
             );
         }
         let count = tracks.len();
-        let queue = match TaskQueue::new(parent, jobs, tracks) {
+        let mut queue = match TaskQueue::new(parent, jobs, tracks) {
             Ok(q) => q,
             Err(e) => return self.deliver(client, bad(&e)),
         };
+        if let Some(rules) = rules
+            && let Err(e) = queue.configure(rules)
+        {
+            return self.deliver(client, bad(&e));
+        }
         let preview = s.preview.take();
         let expected = if let Some(sha) = expected {
             let Some((reviewed, plan)) = preview else {
@@ -942,24 +957,55 @@ impl Core {
             .is_some_and(|s| s.info.state == SessionState::Running && !s.kill_requested)
     }
 
-    /// Fills the free job slots of `parent`'s queue.
+    fn dependencies(
+        &mut self,
+        client: ClientId,
+        parent: SessionId,
+        recheck: Option<(String, String)>,
+    ) {
+        if let Some((name, revision)) = recheck {
+            let Some(q) = self.queues.get_mut(&parent) else {
+                return self.deliver(client, err(ErrorCode::BadRequest, "no active queue"));
+            };
+            if let Err(reason) = q.recheck(&name, revision) {
+                return self.deliver(client, err(ErrorCode::BadRequest, reason));
+            }
+            self.queue_pump(parent);
+        }
+        let response = self
+            .queues
+            .get(&parent)
+            .and_then(|q| q.dependencies(parent))
+            .unwrap_or_else(|| err(ErrorCode::BadRequest, "no dependency queue for this parent"));
+        self.deliver(client, response);
+    }
+
     fn queue_pump(&mut self, parent: SessionId) {
         while self.shutdown_deadline.is_none() && self.session_running(parent) {
-            let Some((index, mut spec)) = self
-                .queues
-                .get_mut(&parent)
-                .and_then(TaskQueue::next_launch)
-            else {
-                return;
-            };
-            spec.group = self
-                .sessions
-                .get(&parent)
-                .and_then(|s| s.info.group.clone());
-            let launched = self.spawn_session(None, spec, None);
             let Some(q) = self.queues.get_mut(&parent) else {
                 return;
             };
+            if let Some((index, inputs)) = q.verification() {
+                if let Some(s) = self.sessions.get_mut(&parent) {
+                    s.git.push_change(Job::Verify { index, inputs });
+                    self.git_pump(parent);
+                }
+                return;
+            }
+            let Some((index, spec)) = q.next_launch() else {
+                return;
+            };
+            self.launch_track(parent, index, spec);
+        }
+    }
+
+    fn launch_track(&mut self, parent: SessionId, index: usize, mut spec: SessionSpec) {
+        spec.group = self
+            .sessions
+            .get(&parent)
+            .and_then(|s| s.info.group.clone());
+        let launched = self.spawn_session(None, spec, None);
+        if let Some(q) = self.queues.get_mut(&parent) {
             match launched {
                 Ok(session) => q.launched(index, session),
                 Err(e) => {
@@ -1975,6 +2021,11 @@ impl Core {
                     self.deliver(c, no_branches(id));
                 }
             }
+            Job::Verify { index, .. } => {
+                if let Some(q) = self.queues.get_mut(&id) {
+                    q.verified(index, Err(error.message));
+                }
+            }
             Job::Prepare { client, .. } => {
                 if let Some(s) = self.sessions.get_mut(&id) {
                     s.preparing = None;
@@ -2007,6 +2058,18 @@ impl Core {
             return;
         }
         match (request, outcome) {
+            (Job::Verify { index, .. }, Outcome::Verified(result)) => {
+                if self.shutdown_deadline.is_none() && self.session_running(id) {
+                    if let Some(spec) = self
+                        .queues
+                        .get_mut(&id)
+                        .and_then(|q| q.verified(index, result))
+                    {
+                        self.launch_track(id, index, spec);
+                    }
+                    self.queue_pump(id);
+                }
+            }
             (
                 Job::Prepare {
                     client,

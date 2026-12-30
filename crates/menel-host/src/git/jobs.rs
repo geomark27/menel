@@ -29,6 +29,10 @@ pub(crate) enum Job {
         client: ClientId,
         branch: String,
     },
+    Verify {
+        index: usize,
+        inputs: Vec<super::verify::Input>,
+    },
     Prepare {
         client: ClientId,
         branch: String,
@@ -51,6 +55,7 @@ pub(crate) enum Outcome {
         remote: Vec<String>,
         worktrees: Vec<GitWorktree>,
     },
+    Verified(Result<(), String>),
     Prepared(Result<menel_ipc::msg::GitPlan, GitError>),
     Done(Result<String, GitError>),
 }
@@ -66,6 +71,7 @@ pub(crate) fn execute(handle: &dyn SessionHandle, cwd: &str, job: &Job) -> Outco
         })
     };
     match job {
+        Job::Verify { inputs, .. } => Outcome::Verified(super::verify::verify(&exec, inputs)),
         Job::Prepare {
             branch,
             count,

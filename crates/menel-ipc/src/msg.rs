@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+mod dependencies;
+pub use dependencies::*;
 pub mod git;
 pub mod guest;
 pub mod messaging;
@@ -40,6 +42,20 @@ pub const FEATURE_MESSAGING_V1: &str = "messaging-v1";
 
 /// Git-backed queues prepared in the parent session (ADR-0026).
 pub const FEATURE_WORKTREE_QUEUE_V1: &str = "worktree-queue-v1";
+
+/// Checked dependencies in Git-backed queues (ADR-0026, C2).
+pub const FEATURE_DEPENDENCIES_V1: &str = "dependencies-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyStatus {
+    pub track: QueueTrack,
+    pub depends_on: Vec<String>,
+    pub waiting_for: Vec<String>,
+    pub revision: String,
+    pub check_session: Option<SessionId>,
+    pub phase: String,
+    pub reason: Option<String>,
+}
 
 /// Most lines a `ClientMsg::ScreenText` gets back; the host clamps larger requests.
 pub const MAX_SCREEN_LINES: u32 = 2_000;
@@ -428,6 +444,19 @@ pub enum ClientMsg {
         jobs: u16,
         tracks: Vec<SessionSpec>,
     },
+    DependencyQueue {
+        parent: SessionId,
+        branch: String,
+        expected: Option<String>,
+        jobs: u16,
+        tracks: Vec<SessionSpec>,
+        rules: Vec<TrackRule>,
+    },
+    Dependencies {
+        parent: SessionId,
+        /// An explicit check retry at a reviewed commit. None only reads status.
+        recheck: Option<(String, String)>,
+    },
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -544,6 +573,12 @@ pub enum HostMsg {
     WorktreeQueue {
         parent: SessionId,
         result: Result<GitPlan, GitError>,
+    },
+    Dependencies {
+        parent: SessionId,
+        jobs: u16,
+        paused: bool,
+        tracks: Vec<DependencyStatus>,
     },
 }
 

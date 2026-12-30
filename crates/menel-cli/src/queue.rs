@@ -3,9 +3,9 @@
 use std::time::{Duration, Instant};
 
 use menel_ipc::msg::{
-    ClientMsg, FEATURE_QUEUE_V1, FEATURE_WORKTREE_QUEUE_V1, GitPlan, HostMsg, MAX_QUEUE_JOBS,
-    MAX_QUEUE_TRACKS, QueueAction, QueueState, QueueTrack, SessionId, SessionSpec,
-    check_session_name,
+    ClientMsg, DependencyStatus, FEATURE_DEPENDENCIES_V1, FEATURE_QUEUE_V1,
+    FEATURE_WORKTREE_QUEUE_V1, GitPlan, HostMsg, MAX_QUEUE_JOBS, MAX_QUEUE_TRACKS, QueueAction,
+    QueueState, QueueTrack, SessionId, SessionSpec, TrackRule, check_session_name,
 };
 use menel_workspace::DeclaredSession;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ const RECEIPT_WAIT: Duration = Duration::from_secs(5);
 pub(crate) fn cmd_queue(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     let (sub, rest) = args.split_first().ok_or_else(unknown_subcommand)?;
     match sub.as_str() {
+        "dependencies" | "recheck" => dependencies(host, sub, rest, io),
         "start" => cmd_start(host, rest, io),
         "status" => cmd_control(host, rest, QueueAction::Status, io),
         "pause" => cmd_control(host, rest, QueueAction::Pause, io),
@@ -30,7 +31,7 @@ pub(crate) fn cmd_queue(host: &str, args: &[String], io: &mut Io) -> Result<(), 
 
 fn unknown_subcommand() -> CliError {
     CliError::usage(
-        "`queue` needs the subcommand start, status, pause, resume or clear; see `menel-cli queue --help`",
+        "`queue` needs the subcommand start, status, dependencies, recheck, pause, resume or clear; see `menel-cli queue --help`",
     )
 }
 
@@ -107,14 +108,35 @@ fn cmd_start(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
             "--branch needs either --dry-run or --at FULL_COMMIT",
         ));
     }
-    let tracks = tracks_of(crate::workspace::load(&p.pos, io)?.declared)?;
+    let loaded = crate::workspace::load_mode(&p.pos, io, true)?;
+    let rules = loaded.ws.queue_rules();
+    let graph = rules
+        .iter()
+        .any(|r| !r.depends_on.is_empty() || !r.check.is_empty());
+    if graph && p.opt("branch").is_none() {
+        return Err(CliError::usage(
+            "dependencies and checks require --branch with --dry-run or --at",
+        ));
+    }
+    let tracks = tracks_of(loaded.declared)?;
     if let Some(branch) = p.opt("branch") {
-        let request = ClientMsg::WorktreeQueue {
-            parent,
-            jobs,
-            branch: branch.to_owned(),
-            expected: p.opt("at").map(str::to_owned),
-            tracks: tracks.clone(),
+        let request = if graph {
+            ClientMsg::DependencyQueue {
+                parent,
+                jobs,
+                branch: branch.into(),
+                expected: p.opt("at").map(str::to_owned),
+                tracks: tracks.clone(),
+                rules: rules.clone(),
+            }
+        } else {
+            ClientMsg::WorktreeQueue {
+                parent,
+                jobs,
+                branch: branch.to_owned(),
+                expected: p.opt("at").map(str::to_owned),
+                tracks: tracks.clone(),
+            }
         };
         let plan = prepare(host, parent, request)?;
         return put(
@@ -122,6 +144,7 @@ fn cmd_start(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
             &render_worktrees(
                 &plan,
                 &tracks,
+                &rules,
                 parent,
                 jobs,
                 p.flag("dry-run"),
@@ -143,6 +166,11 @@ fn cmd_start(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
 
 fn prepare(host: &str, parent: SessionId, request: ClientMsg) -> Result<GitPlan, CliError> {
     let mut c = Client::connect(host, "menel-cli")?;
+    if matches!(request, ClientMsg::DependencyQueue { .. })
+        && !c.features().iter().any(|f| f == FEATURE_DEPENDENCIES_V1)
+    {
+        return Err(CliError::error("the host does not support dependencies-v1"));
+    }
     if !c.features().iter().any(|f| f == FEATURE_WORKTREE_QUEUE_V1) {
         return Err(CliError::error("the host is too old for worktree queues"));
     }
@@ -171,17 +199,26 @@ fn prepare(host: &str, parent: SessionId, request: ClientMsg) -> Result<GitPlan,
 fn render_worktrees(
     plan: &GitPlan,
     specs: &[SessionSpec],
+    rules: &[TrackRule],
     parent: SessionId,
     jobs: u16,
     preview: bool,
     as_json: bool,
 ) -> String {
-    let tracks = specs.iter().zip(&plan.tracks);
+    let graph = rules
+        .iter()
+        .any(|r| !r.depends_on.is_empty() || !r.check.is_empty());
+    let tracks = specs.iter().zip(&plan.tracks).zip(rules);
     if as_json {
-        let rows: Vec<_> = tracks.map(|(s,t)| json!({
-            "name":s.name, "kind":format::kind_str(&s.kind), "program":s.program, "args":s.args,
-            "branch":t.branch, "cwd":t.path
-        })).collect();
+        let rows: Vec<_> = tracks.map(|((s,t),rule)| {
+            let mut row=json!({"name":s.name, "kind":format::kind_str(&s.kind), "program":s.program, "args":s.args,
+                "branch":t.branch, "cwd":t.path});
+            if graph {
+                row["depends_on"]=json!(rule.depends_on);
+                row["check"]=json!(rule.check);
+            }
+            row
+        }).collect();
         return format!(
             "{}\n",
             json!({"dry_run":preview, "parent":parent.0, "jobs":jobs,
@@ -189,17 +226,25 @@ fn render_worktrees(
         );
     }
     let rows: Vec<_> = tracks
-        .map(|(s, t)| {
-            vec![
+        .map(|((s, t), rule)| {
+            let mut row = vec![
                 s.name.clone(),
                 t.branch.clone(),
                 t.path.clone(),
                 format::kind_str(&s.kind),
                 s.program.clone(),
                 json!(s.args).to_string(),
-            ]
+            ];
+            if graph {
+                row.extend([rule.depends_on.join(","), json!(rule.check).to_string()]);
+            }
+            row
         })
         .collect();
+    let mut headers = vec!["TRACK", "BRANCH", "CWD", "KIND", "PROGRAM", "ARGS"];
+    if graph {
+        headers.extend(["NEEDS", "CHECK"]);
+    }
     format!(
         "{} parent={} jobs={jobs} root={} branch={} base={}\n{}",
         if preview { "preview" } else { "queued" },
@@ -207,8 +252,115 @@ fn render_worktrees(
         plan.root,
         plan.branch,
         plan.base,
+        format::render_table(&headers, &rows)
+    )
+}
+
+fn dependencies(host: &str, sub: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
+    let retry = sub == "recheck";
+    let p = parse(
+        "queue",
+        args,
+        &["json"],
+        if retry {
+            &["parent", "at"]
+        } else {
+            &["parent"]
+        },
+    )?;
+    p.exact("queue", usize::from(retry))?;
+    let parent = parent_of(&p)?;
+    let recheck = if retry {
+        let rev = p
+            .opt("at")
+            .ok_or_else(|| CliError::usage("recheck requires --at FULL_COMMIT"))?;
+        Some((p.pos[0].clone(), rev.to_owned()))
+    } else {
+        None
+    };
+    let mut c = Client::connect(host, "menel-cli")?;
+    if !c.features().iter().any(|f| f == FEATURE_DEPENDENCIES_V1) {
+        return Err(CliError::error("the host does not support dependencies-v1"));
+    }
+    c.send(ClientMsg::Dependencies { parent, recheck })?;
+    let deadline = Instant::now() + RECEIPT_WAIT;
+    loop {
+        match c.recv(deadline.saturating_duration_since(Instant::now())) {
+            Recv::Msg((
+                _,
+                HostMsg::Dependencies {
+                    parent: id,
+                    jobs,
+                    paused,
+                    tracks,
+                },
+            )) if id == parent => {
+                return put(
+                    io.out,
+                    &render_dependencies(parent, jobs, paused, &tracks, p.flag("json")),
+                );
+            }
+            Recv::Msg((_, HostMsg::Error { code, message })) => {
+                return Err(host_error(code, &message));
+            }
+            Recv::Msg(_) if Instant::now() < deadline => {}
+            _ => {
+                return Err(CliError::error(
+                    "no dependency receipt. Inspect queue dependencies before retrying",
+                ));
+            }
+        }
+    }
+}
+
+fn render_dependencies(
+    parent: SessionId,
+    jobs: u16,
+    paused: bool,
+    tracks: &[DependencyStatus],
+    as_json: bool,
+) -> String {
+    if as_json {
+        let rows:Vec<_>=tracks.iter().map(|d|json!({
+            "name":d.track.name,"state":queue_state_str(&d.track.state),"session":d.track.session.map(|s|s.0),
+            "depends_on":d.depends_on,"waiting_for":d.waiting_for,"revision":d.revision,
+            "check_session":d.check_session.map(|s|s.0),"phase":d.phase,"reason":d.reason
+        })).collect();
+        return format!(
+            "{}\n",
+            json!({"parent":parent.0,"jobs":jobs,"paused":paused,"tracks":rows})
+        );
+    }
+    let id = |s: Option<SessionId>| s.map_or("-".into(), |s| s.0.to_string());
+    let rows: Vec<_> = tracks
+        .iter()
+        .map(|d| {
+            vec![
+                d.track.name.clone(),
+                id(d.track.session),
+                id(d.check_session),
+                queue_state_str(&d.track.state).into(),
+                d.phase.clone(),
+                d.waiting_for.join(","),
+                d.revision.clone(),
+                d.reason.clone().unwrap_or_default(),
+            ]
+        })
+        .collect();
+    format!(
+        "parent={} jobs={jobs} paused={paused}\n{}",
+        parent.0,
         format::render_table(
-            &["TRACK", "BRANCH", "CWD", "KIND", "PROGRAM", "ARGS"],
+            &[
+                "TRACK",
+                "WORKER",
+                "CHECK",
+                "STATE",
+                "PHASE",
+                "WAITING FOR",
+                "REVISION",
+                "REASON"
+            ],
             &rows
         )
     )
