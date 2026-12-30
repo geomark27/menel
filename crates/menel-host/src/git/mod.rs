@@ -6,6 +6,7 @@
 
 pub(crate) mod jobs;
 mod parse;
+mod prepare;
 mod run;
 
 use parse::{

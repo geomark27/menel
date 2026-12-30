@@ -20,9 +20,9 @@ use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
     ClientMsg, Envelope, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1, FEATURE_GIT,
     FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1, FEATURE_RESTART, FEATURE_SCREEN, FEATURE_WORKTREE_ADD,
-    HostMsg, MessageAction, MessageKind, MessageOutcome, MessageResult, MessageSnapshot,
-    PROTOCOL_VERSION, ProjectColor, QueueAction, QueueState, SeqCheck, SessionId, SessionInfo,
-    SessionKind, SessionSpec, SessionState, Size,
+    FEATURE_WORKTREE_QUEUE_V1, HostMsg, MessageAction, MessageKind, MessageOutcome, MessageResult,
+    MessageSnapshot, PROTOCOL_VERSION, ProjectColor, QueueAction, QueueState, SeqCheck, SessionId,
+    SessionInfo, SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -318,7 +318,8 @@ fn hello_and_version_mismatch() {
                     FEATURE_WORKTREE_ADD,
                     FEATURE_AGENT_REPORT_V1,
                     FEATURE_QUEUE_V1,
-                    FEATURE_MESSAGING_V1
+                    FEATURE_MESSAGING_V1,
+                    FEATURE_WORKTREE_QUEUE_V1
                 ]
             );
             assert_eq!(host_pid, std::process::id());
@@ -2564,4 +2565,45 @@ fn messaging_revoked_connection_gets_no_developer_rights() {
             "revoked connection ran {action:?}"
         );
     }
+}
+
+#[test]
+fn messaging_provider_disconnect_drops_routes_even_if_the_shell_survives() {
+    let Pair {
+        host,
+        mut a,
+        b,
+        mut dev,
+        sessions: [_, session],
+        handles: [_, old],
+    } = messaging_pair("msg-provider");
+    dev.send(ClientMsg::AgentReport {
+        session,
+        kind: "claude".into(),
+        state: menel_ipc::msg::AgentState::Working,
+        message: None,
+    });
+    dev.expect(|m| match m {
+        HostMsg::AgentReportAccepted { session: id } if *id == session => Some(()),
+        HostMsg::Error { message, .. } => panic!("{message}"),
+        _ => None,
+    });
+    send(&mut a, "pending", old, MessageKind::Note, None).unwrap();
+    // The background reader owns a second handle to the adapter connection.
+    b.conn.shutdown().unwrap();
+    drop(b);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while inspect(&mut dev).participants.contains(&(old, session)) {
+        assert!(
+            Instant::now() < deadline,
+            "disconnected adapter is still bound"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut replacement = host.client("replacement");
+    let fresh = bind(&mut replacement, session);
+    assert_ne!(old, fresh);
+    assert!(inspect(&mut dev).routes.is_empty());
+    assert!(poll(&mut replacement).is_none());
+    assert!(send(&mut a, "new", fresh, MessageKind::Note, None).is_err());
 }

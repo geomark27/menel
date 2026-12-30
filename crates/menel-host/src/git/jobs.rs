@@ -29,6 +29,13 @@ pub(crate) enum Job {
         client: ClientId,
         branch: String,
     },
+    Prepare {
+        client: ClientId,
+        branch: String,
+        count: u16,
+        expected: Option<Box<menel_ipc::msg::GitPlan>>,
+        folder: String,
+    },
     WorktreeAdd {
         client: ClientId,
         branch: String,
@@ -44,7 +51,7 @@ pub(crate) enum Outcome {
         remote: Vec<String>,
         worktrees: Vec<GitWorktree>,
     },
-    /// Result of a switch, a worktree or a worktree add.
+    Prepared(Result<menel_ipc::msg::GitPlan, GitError>),
     Done(Result<String, GitError>),
 }
 
@@ -59,6 +66,17 @@ pub(crate) fn execute(handle: &dyn SessionHandle, cwd: &str, job: &Job) -> Outco
         })
     };
     match job {
+        Job::Prepare {
+            branch,
+            count,
+            expected,
+            ..
+        } => Outcome::Prepared(super::prepare::prepare(
+            &exec,
+            branch,
+            *count,
+            expected.as_deref(),
+        )),
         Job::Status => Outcome::Status(run::status(&exec)),
         Job::Branches { .. } => {
             let (local, remote, worktrees) = run::branches(&exec);

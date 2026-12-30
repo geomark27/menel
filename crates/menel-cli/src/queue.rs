@@ -3,8 +3,9 @@
 use std::time::{Duration, Instant};
 
 use menel_ipc::msg::{
-    ClientMsg, FEATURE_QUEUE_V1, HostMsg, MAX_QUEUE_JOBS, MAX_QUEUE_TRACKS, QueueAction,
-    QueueState, QueueTrack, SessionId, SessionSpec, check_session_name,
+    ClientMsg, FEATURE_QUEUE_V1, FEATURE_WORKTREE_QUEUE_V1, GitPlan, HostMsg, MAX_QUEUE_JOBS,
+    MAX_QUEUE_TRACKS, QueueAction, QueueState, QueueTrack, SessionId, SessionSpec,
+    check_session_name,
 };
 use menel_workspace::DeclaredSession;
 use serde_json::{Value, json};
@@ -89,11 +90,45 @@ fn tracks_of(declared: Vec<DeclaredSession>) -> Result<Vec<SessionSpec>, CliErro
 }
 
 fn cmd_start(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
-    let p = parse("queue", args, &["dry-run", "json"], &["parent", "jobs"])?;
+    let p = parse(
+        "queue",
+        args,
+        &["dry-run", "json"],
+        &["parent", "jobs", "branch", "at"],
+    )?;
     p.exact("queue", 1)?;
     let parent = parent_of(&p)?;
     let jobs = jobs_of(&p)?;
+    if p.opt("at").is_some() && p.opt("branch").is_none() {
+        return Err(CliError::usage("--at requires --branch"));
+    }
+    if p.opt("branch").is_some() && (p.flag("dry-run") == p.opt("at").is_some()) {
+        return Err(CliError::usage(
+            "--branch needs either --dry-run or --at FULL_COMMIT",
+        ));
+    }
     let tracks = tracks_of(crate::workspace::load(&p.pos, io)?.declared)?;
+    if let Some(branch) = p.opt("branch") {
+        let request = ClientMsg::WorktreeQueue {
+            parent,
+            jobs,
+            branch: branch.to_owned(),
+            expected: p.opt("at").map(str::to_owned),
+            tracks: tracks.clone(),
+        };
+        let plan = prepare(host, parent, request)?;
+        return put(
+            io.out,
+            &render_worktrees(
+                &plan,
+                &tracks,
+                parent,
+                jobs,
+                p.flag("dry-run"),
+                p.flag("json"),
+            ),
+        );
+    }
     if p.flag("dry-run") {
         return put(io.out, &render_plan(parent, jobs, &tracks, p.flag("json")));
     }
@@ -103,6 +138,79 @@ fn cmd_start(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         QueueAction::Start { jobs, tracks },
         p.flag("json"),
         io,
+    )
+}
+
+fn prepare(host: &str, parent: SessionId, request: ClientMsg) -> Result<GitPlan, CliError> {
+    let mut c = Client::connect(host, "menel-cli")?;
+    if !c.features().iter().any(|f| f == FEATURE_WORKTREE_QUEUE_V1) {
+        return Err(CliError::error("the host is too old for worktree queues"));
+    }
+    c.send(request)?;
+    // The host runs a bounded Git checkout per track. Losing this receipt does not
+    // cancel those jobs, so a retry must be an explicit developer decision.
+    let deadline = Instant::now() + Duration::from_secs(3600);
+    loop {
+        match c.recv(deadline.saturating_duration_since(Instant::now())) {
+            Recv::Msg((_, HostMsg::WorktreeQueue { parent: id, result })) if id == parent => {
+                return result.map_err(|e| CliError::error(e.message));
+            }
+            Recv::Msg((_, HostMsg::Error { code, message })) => {
+                return Err(host_error(code, &message));
+            }
+            Recv::Msg(_) if Instant::now() < deadline => {}
+            _ => {
+                return Err(CliError::error(
+                    "no receipt. Inspect queue status and git worktree list before retrying",
+                ));
+            }
+        }
+    }
+}
+
+fn render_worktrees(
+    plan: &GitPlan,
+    specs: &[SessionSpec],
+    parent: SessionId,
+    jobs: u16,
+    preview: bool,
+    as_json: bool,
+) -> String {
+    let tracks = specs.iter().zip(&plan.tracks);
+    if as_json {
+        let rows: Vec<_> = tracks.map(|(s,t)| json!({
+            "name":s.name, "kind":format::kind_str(&s.kind), "program":s.program, "args":s.args,
+            "branch":t.branch, "cwd":t.path
+        })).collect();
+        return format!(
+            "{}\n",
+            json!({"dry_run":preview, "parent":parent.0, "jobs":jobs,
+            "root":plan.root, "base":plan.base, "branch":plan.branch, "tracks":rows})
+        );
+    }
+    let rows: Vec<_> = tracks
+        .map(|(s, t)| {
+            vec![
+                s.name.clone(),
+                t.branch.clone(),
+                t.path.clone(),
+                format::kind_str(&s.kind),
+                s.program.clone(),
+                json!(s.args).to_string(),
+            ]
+        })
+        .collect();
+    format!(
+        "{} parent={} jobs={jobs} root={} branch={} base={}\n{}",
+        if preview { "preview" } else { "queued" },
+        parent.0,
+        plan.root,
+        plan.branch,
+        plan.base,
+        format::render_table(
+            &["TRACK", "BRANCH", "CWD", "KIND", "PROGRAM", "ARGS"],
+            &rows
+        )
     )
 }
 

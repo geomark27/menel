@@ -182,8 +182,8 @@ the resolved plan once. Changing the file later leaves the queue unchanged.
 Use a flat `menel.toml` with 1–64 uniquely named sessions and no `parent` fields. Each
 track becomes a visible child of the selected parent and joins its project. Give each
 track a finite command. Interactive shells and agents keep their slots until they exit.
-Use distinct `cwd` values for worktrees you have already prepared. A queue does not
-create worktrees. Avoid launching the same commands separately via `up`.
+Use distinct `cwd` values for worktrees you have already prepared. The ordinary queue leaves Git
+untouched. Avoid launching the same commands separately via `up`.
 
 - `--jobs` accepts 1–16. Booting and running workers count towards this per-queue limit.
   The parent occupies no slot. A successful exit starts the next pending track in file
@@ -201,6 +201,66 @@ create worktrees. Avoid launching the same commands separately via `up`.
 - Closing the UI or CLI leaves the queue running. Ending the parent discards its queue
   and stops new launches. Queue state lives in host memory and is lost on host restart.
   Ordinary workspace launches keep their current behaviour.
+
+### Prepare a worktree per track
+
+Use this opt-in variant of `queue start` with a host advertising `worktree-queue-v1`.
+Start from a clean primary checkout on the intended base branch. Check the live parent
+ID and its directory with `menel-cli ls --json`. The **parent session** determines
+the Git repository. The workspace file supplies commands and may live elsewhere.
+
+For example, save this file as `menel.toml` in a separate folder called `tracks`.
+These commands just print each child branch and exit.
+
+```toml
+[workspace]
+name = "demo"
+
+[[session]]
+name = "api"
+command = ["git", "branch", "--show-current"]
+
+[[session]]
+name = "tests"
+command = ["git", "branch", "--show-current"]
+```
+
+Use the same execution environment as the parent for every session. For a Windows
+host and a WSL parent, run `menel-cli.exe` and set `shell = "wsl"` in each session,
+or `shell = "wsl:Debian"` if the parent explicitly names Debian. Check the exact
+kind in the session list. The CLI reads the file. Git runs on the parent's side.
+
+```sh
+menel-cli queue start tracks --parent 42 --jobs 2 --branch feature/demo --dry-run --json
+```
+
+Review the repository, full base commit, branches, paths and commands. Check the
+workspace file for environment values, which the preview omits. Avoid secrets in
+arguments. Preview requires a live host and leaves Git and child sessions untouched.
+Replace `FULL_COMMIT` below with the complete `base` value from the preview.
+
+```sh
+menel-cli queue start tracks --parent 42 --jobs 2 --branch feature/demo --at FULL_COMMIT --json
+menel-cli queue status --parent 42 --json
+```
+
+The host keeps one preview per parent in memory. A new preview replaces it. A start
+consumes it. Preview again after changes, a refused start or a host restart. The host
+checks the resolved commands, environment, job limit and Git plan again before writing.
+It refuses a detached or linked checkout, uncommitted or untracked files, an existing
+branch or destination, and changes to the base revision.
+
+For a checkout named `shop`, MENEL creates `feature/demo` in place and branches
+`demo-agent-1` and `demo-agent-2` under `../shop.worktrees/` at the same commit.
+The generated directories replace the declared working directories. Preparation runs
+in file order. The host verifies all tracks before launching any of them. Use
+`queue pause` during setup to hold launches while Git finishes. The start receipt
+confirms preparation and queue admission. Use status for worker IDs and outcomes.
+
+If setup stops, inspect `git branch`, `git worktree list` and queue status before
+retrying. Closing the CLI does not cancel Git. MENEL preserves partial changes.
+Clearing the queue leaves branches and worktrees intact. Review and integrate the
+tracks into the parent yourself. Only the parent needs a final review against the base.
 
 ### Mission Control and attention
 

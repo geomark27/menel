@@ -26,7 +26,7 @@ pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cap per output stream, in bytes.
 pub const MAX_OUTPUT: usize = 1024 * 1024;
 
-fn fail(kind: GitErrorKind, message: impl Into<String>) -> GitError {
+pub(super) fn fail(kind: GitErrorKind, message: impl Into<String>) -> GitError {
     GitError {
         kind,
         message: message.into(),
@@ -34,7 +34,11 @@ fn fail(kind: GitErrorKind, message: impl Into<String>) -> GitError {
 }
 
 /// Runs `argv`; a timeout, a kill or a spawn error is already a [`GitError`].
-fn run(exec: Exec, argv: Vec<String>, timeout: Duration) -> Result<ExecOutput, GitError> {
+pub(super) fn run(
+    exec: Exec,
+    argv: Vec<String>,
+    timeout: Duration,
+) -> Result<ExecOutput, GitError> {
     match exec(argv, timeout) {
         Ok(out) if out.timed_out => Err(fail(GitErrorKind::Timeout, "git took too long")),
         Ok(out) => Ok(out),
@@ -45,15 +49,15 @@ fn run(exec: Exec, argv: Vec<String>, timeout: Duration) -> Result<ExecOutput, G
     }
 }
 
-fn succeeded(out: &ExecOutput) -> bool {
+pub(super) fn succeeded(out: &ExecOutput) -> bool {
     out.code == Some(0)
 }
 
-fn text(bytes: &[u8]) -> String {
+pub(super) fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn stderr_of(out: &ExecOutput) -> String {
+pub(super) fn stderr_of(out: &ExecOutput) -> String {
     let s = text(&out.stderr);
     let s = s.trim();
     if s.is_empty() {

@@ -1245,3 +1245,354 @@ fn queue_failure_blocks_the_next_command_until_resume() {
     assert_eq!(ls_rows(&host).len(), 3);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A committed two-track workspace in `<dir>/repo`, so its worktrees also stay inside `dir`.
+struct TrackRepo {
+    dir: PathBuf,
+}
+
+impl Drop for TrackRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl TrackRepo {
+    /// `None` when `git` is not installed.
+    fn new() -> Option<TrackRepo> {
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("skipping: git is not installed");
+            return None;
+        }
+        let repo = TrackRepo {
+            dir: std::env::temp_dir().join(unique("tracks-git")),
+        };
+        std::fs::create_dir_all(repo.root()).unwrap();
+        repo.git(&["init", "-q"]);
+        repo.git(&["symbolic-ref", "HEAD", "refs/heads/develop"]);
+        repo.git(&["config", "core.autocrlf", "false"]);
+        let mut plan = String::from("[workspace]\nname = \"demo\"\n");
+        for name in ["one", "two"] {
+            plan.push_str(&format!(
+                "\n[[session]]\nname = \"{name}\"\ncommand = [\"{}\"]\n",
+                shell()
+            ));
+        }
+        std::fs::write(repo.root().join("menel.toml"), plan).unwrap();
+        repo.commit("plan");
+        Some(repo)
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.join("repo")
+    }
+
+    fn trees(&self) -> PathBuf {
+        self.dir.join("repo.worktrees")
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        git_in(&self.root(), args)
+    }
+
+    fn commit(&self, message: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", message]);
+    }
+
+    fn head(&self) -> String {
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// Everything a preview or a refused start must leave as it was.
+    fn snapshot(&self, host: &Host) -> (String, String, String, String, bool, usize) {
+        (
+            self.git(&["symbolic-ref", "HEAD"]),
+            self.git(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+            self.git(&["worktree", "list", "--porcelain"]),
+            self.git(&["status", "--porcelain", "--untracked-files=all"]),
+            self.trees().exists(),
+            ls_rows(host).len(),
+        )
+    }
+
+    fn lead(&self, host: &Host) -> String {
+        let root = self.root();
+        let o = host.cli(&[
+            "spawn",
+            "--name",
+            "lead",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--",
+            shell(),
+        ]);
+        assert_eq!(o.code, 0, "{}", o.err);
+        o.text().trim().to_string()
+    }
+
+    /// `queue start` with `--dry-run`, or with `--at SHA` when `at` is given.
+    fn queue_start(&self, host: &Host, parent: &str, at: Option<&str>) -> Out {
+        let root = self.root();
+        let mut args = vec![
+            "queue",
+            "start",
+            root.to_str().unwrap(),
+            "--parent",
+            parent,
+            "--jobs",
+            "2",
+            "--branch",
+            "feature/demo",
+            "--json",
+        ];
+        match at {
+            Some(sha) => args.extend(["--at", sha]),
+            None => args.push("--dry-run"),
+        }
+        host.cli(&args)
+    }
+
+    /// Both the preview and the start at `HEAD` fail and change nothing.
+    fn assert_refused(&self, host: &Host, parent: &str) {
+        let before = self.snapshot(host);
+        let head = self.head();
+        for at in [None, Some(head.as_str())] {
+            let o = self.queue_start(host, parent, at);
+            assert_eq!(o.code, 1, "{at:?}: {} {}", o.text(), o.err);
+            assert!(o.out.is_empty(), "{}", o.text());
+            assert_eq!(self.snapshot(host), before, "{at:?}");
+        }
+    }
+
+    /// Checks the report shared by preview and start; returns the two track paths.
+    fn check_report(&self, v: &serde_json::Value, base: &str) -> Vec<PathBuf> {
+        assert_eq!(v["base"], base, "{v}");
+        assert_eq!(v["branch"], "feature/demo", "{v}");
+        assert_eq!(
+            canonical(v["root"].as_str().unwrap()),
+            canonical(self.root()),
+            "{v}"
+        );
+        let tracks = v["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 2, "{v}");
+        tracks
+            .iter()
+            .zip([("one", "demo-agent-1"), ("two", "demo-agent-2")])
+            .map(|(track, (name, branch))| {
+                assert_eq!(track["name"], name, "{v}");
+                assert_eq!(track["branch"], branch, "{v}");
+                assert_eq!(track["program"], shell(), "{v}");
+                assert_eq!(track["args"], serde_json::json!([]), "{v}");
+                let cwd = PathBuf::from(track["cwd"].as_str().unwrap());
+                assert_eq!(cwd.file_name().unwrap(), branch, "{v}");
+                let trees = cwd.parent().unwrap();
+                assert_eq!(trees.file_name().unwrap(), "repo.worktrees", "{v}");
+                // The worktree does not exist yet in a preview: compare what does.
+                assert_eq!(
+                    canonical(trees.parent().unwrap()),
+                    canonical(&self.dir),
+                    "{v}"
+                );
+                cwd
+            })
+            .collect()
+    }
+}
+
+fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Git and the host may spell one folder differently (symlinks, separators).
+fn canonical(path: impl AsRef<std::path::Path>) -> PathBuf {
+    let path = path.as_ref();
+    std::fs::canonicalize(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn queue_worktrees_preview_then_start_isolated_children() {
+    // Declared before the host: its sessions must end before the folders are removed.
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("wt-ok");
+    let parent = repo.lead(&host);
+    let base = repo.head();
+    let before = repo.snapshot(&host);
+
+    let o = repo.queue_start(&host, &parent, None);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let preview = wait_json(&o);
+    repo.check_report(&preview, &base);
+    assert_eq!(
+        repo.snapshot(&host),
+        before,
+        "the preview changed something"
+    );
+
+    let o = repo.queue_start(&host, &parent, Some(&base));
+    assert_eq!(o.code, 0, "{}", o.err);
+    let paths = repo.check_report(&wait_json(&o), &base);
+    assert_ne!(canonical(&paths[0]), canonical(&paths[1]));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ids: Vec<u64> = loop {
+        let o = host.cli(&["queue", "status", "--parent", &parent, "--json"]);
+        assert_eq!(o.code, 0, "{}", o.err);
+        let v = wait_json(&o);
+        let tracks = v["tracks"].as_array().unwrap();
+        if tracks.len() == 2 && tracks.iter().all(|t| t["state"] == "running") {
+            break tracks
+                .iter()
+                .map(|t| t["session"].as_u64().unwrap())
+                .collect();
+        }
+        assert!(Instant::now() < deadline, "tracks did not start: {v}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_ne!(ids[0], ids[1]);
+
+    let rows = ls_rows(&host);
+    assert_eq!(rows.len(), 3);
+    for ((id, path), branch) in ids.iter().zip(&paths).zip(["demo-agent-1", "demo-agent-2"]) {
+        let row = rows.iter().find(|r| r["id"] == *id).unwrap();
+        assert_eq!(row["parent"].to_string(), parent, "{row}");
+        assert_eq!(
+            canonical(row["cwd"].as_str().unwrap()),
+            canonical(path),
+            "{row}"
+        );
+        assert_eq!(git_in(path, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git_in(path, &["symbolic-ref", "--short", "HEAD"]), branch);
+    }
+    assert_eq!(repo.head(), base);
+    assert_eq!(
+        repo.git(&["symbolic-ref", "--short", "HEAD"]),
+        "feature/demo"
+    );
+    assert_eq!(
+        repo.git(&["status", "--porcelain", "--untracked-files=all"]),
+        ""
+    );
+}
+
+#[test]
+fn queue_worktrees_refuse_a_dirty_checkout() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("wt-dirty");
+    let parent = repo.lead(&host);
+
+    let preview = repo.queue_start(&host, &parent, None);
+    assert_eq!(preview.code, 0, "{}", preview.err);
+    let untracked = repo.root().join("untracked.txt");
+    std::fs::write(&untracked, "keep me\n").unwrap();
+    let dirty = repo.queue_start(&host, &parent, Some(&repo.head()));
+    assert_eq!(dirty.code, 1);
+    assert!(dirty.err.contains("uncommitted"), "{}", dirty.err);
+    repo.assert_refused(&host, &parent);
+    assert_eq!(std::fs::read_to_string(&untracked).unwrap(), "keep me\n");
+    std::fs::remove_file(&untracked).unwrap();
+
+    let plan = repo.root().join("menel.toml");
+    let mut text = std::fs::read_to_string(&plan).unwrap();
+    text.push_str("# edited\n");
+    std::fs::write(&plan, &text).unwrap();
+    repo.assert_refused(&host, &parent);
+    assert_eq!(std::fs::read_to_string(&plan).unwrap(), text);
+}
+
+#[test]
+fn queue_worktrees_refuse_a_taken_second_path_or_branch() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("wt-taken");
+    let parent = repo.lead(&host);
+
+    let taken = repo.trees().join("demo-agent-2");
+    std::fs::create_dir_all(&taken).unwrap();
+    std::fs::write(taken.join("keep.txt"), "keep me\n").unwrap();
+    repo.assert_refused(&host, &parent);
+    assert_eq!(
+        std::fs::read_to_string(taken.join("keep.txt")).unwrap(),
+        "keep me\n"
+    );
+    assert!(!repo.trees().join("demo-agent-1").exists());
+    std::fs::remove_dir_all(repo.trees()).unwrap();
+
+    repo.git(&["branch", "demo-agent-2"]);
+    repo.assert_refused(&host, &parent);
+    assert!(!repo.trees().join("demo-agent-1").exists());
+}
+
+#[test]
+fn queue_worktrees_refuse_a_stale_revision() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("wt-stale");
+    let parent = repo.lead(&host);
+
+    let o = repo.queue_start(&host, &parent, None);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let stale = wait_json(&o)["base"].as_str().unwrap().to_owned();
+    std::fs::write(repo.root().join("later.txt"), "later\n").unwrap();
+    repo.commit("later");
+    assert_ne!(repo.head(), stale);
+
+    let before = repo.snapshot(&host);
+    let o = repo.queue_start(&host, &parent, Some(&stale));
+    assert_eq!(o.code, 1, "{} {}", o.text(), o.err);
+    assert!(o.out.is_empty(), "{}", o.text());
+    assert_eq!(repo.snapshot(&host), before);
+}
+
+#[test]
+fn queue_worktrees_require_the_reviewed_commands_even_at_the_same_commit() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("wt-plan");
+    let parent = repo.lead(&host);
+    let base = repo.head();
+    let before = repo.snapshot(&host);
+    let start = || repo.queue_start(&host, &parent, Some(&base));
+    assert_eq!(start().code, 1);
+    let preview = repo.queue_start(&host, &parent, None);
+    assert_eq!(preview.code, 0, "{}", preview.err);
+
+    // A workspace file can live outside the checkout, so HEAD alone cannot pin commands.
+    let alternate = repo.dir.join("menel.toml");
+    let original = std::fs::read_to_string(repo.root().join("menel.toml")).unwrap();
+    std::fs::write(&alternate, original.replace(shell(), "another-tool")).unwrap();
+    let changed = host.cli(&[
+        "queue",
+        "start",
+        alternate.to_str().unwrap(),
+        "--parent",
+        &parent,
+        "--jobs",
+        "2",
+        "--branch",
+        "feature/demo",
+        "--at",
+        &base,
+    ]);
+    assert_eq!(changed.code, 1, "{}", changed.err);
+    assert!(changed.err.contains("plan changed"), "{}", changed.err);
+    assert_eq!(start().code, 1, "a failed attempt consumes its preview");
+    assert_eq!(repo.snapshot(&host), before);
+}
