@@ -2,7 +2,9 @@
 //! sessions and reports how they end.
 
 mod dependencies;
-use dependencies::Gate;
+mod recovery;
+use dependencies::{Gate, Phase};
+use recovery::Bound;
 
 use std::collections::HashSet;
 
@@ -30,12 +32,16 @@ impl Track {
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct TaskQueue {
+    parent: SessionId,
     jobs: u16,
     /// Set by `Pause` and by any failed track.
     paused: bool,
     tracks: Vec<Track>,
     graph: bool,
     verifying: Option<usize>,
+    /// Set by `bind_worktrees`; only such a queue can be recovered.
+    bound: Option<Bound>,
+    task_id: Option<u64>,
 }
 
 impl TaskQueue {
@@ -80,10 +86,13 @@ impl TaskQueue {
             });
         }
         Ok(Self {
+            parent,
             jobs,
             paused: false,
             graph: false,
             verifying: None,
+            bound: None,
+            task_id: None,
             tracks,
         })
     }
@@ -94,11 +103,14 @@ impl TaskQueue {
         if self.tracks.len() != plan.tracks.len() {
             return Err("worktree count changed".into());
         }
+        // Before the loop: the fingerprint covers the declared working directories.
+        let bound = self.bound_to(plan)?;
         for (track, tree) in self.tracks.iter_mut().zip(&plan.tracks) {
             let spec = track.spec.as_mut().ok_or("track already launched")?;
             spec.cwd = Some(tree.path.clone());
         }
         self.bind_inputs(plan);
+        self.bound = Some(bound);
         Ok(())
     }
 
@@ -121,12 +133,18 @@ impl TaskQueue {
             .find(|(_, t)| t.state == QueueState::Pending)?;
         let spec = track.spec.take()?;
         track.state = QueueState::Booting;
+        track.gate.attempts = track.gate.attempts.saturating_add(1);
         Some((index, spec))
     }
 
     pub(crate) fn launched(&mut self, index: usize, session: SessionId) {
         if let Some(t) = self.tracks.get_mut(index) {
             t.session = Some(session);
+            if t.gate.phase == Phase::Check {
+                t.gate.check_id = Some(session);
+            } else {
+                t.gate.worker_id = Some(session);
+            }
         }
     }
 

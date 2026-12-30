@@ -28,6 +28,7 @@ pub mod hostlog;
 pub mod local;
 mod messaging;
 mod queue;
+mod recovery;
 mod registry;
 mod server;
 pub mod state;

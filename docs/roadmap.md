@@ -41,15 +41,16 @@ P0 exercised the parent and track workflow manually. P1 added visible sessions a
 attention controls. P2 added worktree inspection, session recovery and resource insights.
 P3 added [explicit agent reports](adr/0027-agent-reports.md). The subsequent
 [host queue](adr/0028-host-queue.md) runs a flat list of child sessions with bounded
-concurrency. It survives UI disconnects and loses its state on host restart.
+concurrency. It survives UI disconnects. Plain queues end on host restart.
 See [Run a queue](guide/alpha.md#run-a-queue-of-child-sessions).
 
 ### Constellation after P3
 
 C0 [local messaging](guide/agent-messaging.md), C1
-[worktree queues](guide/alpha.md#prepare-a-worktree-per-track) and C2
-[dependency scheduling](guide/alpha.md#schedule-tracks-with-dependencies) are in validation.
-C3–C7 remain proposed. [ADR-0026](adr/0026-native-orchestration.md#delivery-and-acceptance)
+[worktree queues](guide/alpha.md#prepare-a-worktree-per-track), C2
+[dependency scheduling](guide/alpha.md#schedule-tracks-with-dependencies) and C3
+[supervised recovery](adr/0030-queue-recovery.md) are in validation.
+C4–C7 remain proposed. [ADR-0026](adr/0026-native-orchestration.md#delivery-and-acceptance)
 defines their acceptance scenarios. Developers can use messaging independently and
 retain control over launches, permissions, integration and publication.
 
@@ -58,7 +59,7 @@ retain control over launches, permissions, integration and publication.
 | [C0](adr/0029-agent-messaging.md) | Direct and group messages with explicit permissions, receipts and replies |
 | [C1](guide/alpha.md#prepare-a-worktree-per-track) | Parent branch and isolated worktrees for visible child sessions |
 | [C2](guide/alpha.md#schedule-tracks-with-dependencies) | Dependency scheduling based on verified prerequisites |
-| C3 | Durable task state and supervised recovery after host restart |
+| [C3](guide/alpha.md#recover-a-worktree-queue) | Durable task state and supervised recovery after host restart |
 | C4 | Provider and model selection within resource and cost limits |
 | C5 | Developer-led integration and one validated handoff |
 | C6 | Unified view of progress, communication and intervention controls |

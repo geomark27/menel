@@ -40,18 +40,34 @@ impl Host {
     fn start(tag: &str) -> Host {
         let name = unique(tag);
         let dir = std::env::temp_dir().join(&name);
-        let cfg = HostConfig::new(name.clone(), dir.clone());
-        let thread = thread::spawn(move || run_host(cfg));
+        let mut host = Host {
+            name,
+            dir,
+            thread: None,
+        };
+        host.launch();
+        host
+    }
+
+    fn launch(&mut self) {
+        let cfg = HostConfig::new(self.name.clone(), self.dir.clone());
+        self.thread = Some(thread::spawn(move || run_host(cfg)));
         let deadline = Instant::now() + Duration::from_secs(20);
-        while Connection::connect(&name).is_err() {
+        while Connection::connect(&self.name).is_err() {
             assert!(Instant::now() < deadline, "host did not start");
             thread::sleep(Duration::from_millis(50));
         }
-        Host {
-            name,
-            dir,
-            thread: Some(thread),
-        }
+    }
+
+    /// Stops this host, then starts a new one on the same state directory.
+    fn restart(&mut self) {
+        let o = self.cli(&["shutdown"]);
+        assert_eq!(o.code, 0, "{}", o.err);
+        self.thread.take().unwrap().join().unwrap().unwrap();
+        // Both hosts share this test process. Windows can retain pipe handles
+        // while clients unwind. Use a fresh endpoint and keep the same state.
+        self.name = unique("restarted");
+        self.launch();
     }
 
     fn cli(&self, args: &[&str]) -> Out {
@@ -1337,6 +1353,10 @@ impl TrackRepo {
 
     /// `queue start` with `--dry-run`, or with `--at SHA` when `at` is given.
     fn queue_start(&self, host: &Host, parent: &str, at: Option<&str>) -> Out {
+        self.queue_start_jobs(host, parent, "2", at)
+    }
+
+    fn queue_start_jobs(&self, host: &Host, parent: &str, jobs: &str, at: Option<&str>) -> Out {
         let root = self.root();
         let mut args = vec![
             "queue",
@@ -1345,7 +1365,7 @@ impl TrackRepo {
             "--parent",
             parent,
             "--jobs",
-            "2",
+            jobs,
             "--branch",
             "feature/demo",
             "--json",
@@ -1794,6 +1814,228 @@ fn queue_dependency_blocks_on_a_stale_input() {
         v["tracks"][0]["check_session"]
     );
     assert_ne!(recheck(&revision).code, 0, "consumer has already started");
+}
+
+fn history(host: &Host) -> Vec<serde_json::Value> {
+    let o = host.cli(&["queue", "history", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    wait_json(&o).as_array().expect("history array").clone()
+}
+
+/// Waits until the only history record has these track states, in plan order.
+fn history_until(host: &Host, states: &[&str]) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let records = history(host);
+        assert_eq!(records.len(), 1, "{records:?}");
+        let tracks = records[0]["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), states.len(), "{records:?}");
+        if tracks.iter().zip(states).all(|(t, s)| t["state"] == *s) {
+            return records[0].clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {states:?}: {records:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn active_record(host: &Host, parent: &str) -> serde_json::Value {
+    let mut active = history(host);
+    active.retain(|r| r["active"] == true);
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0]["parent"].to_string(), parent, "{active:?}");
+    active.remove(0)
+}
+
+fn start_jobs(repo: &TrackRepo, host: &Host, parent: &str, jobs: &str) {
+    for at in [None, Some(repo.head())] {
+        let o = repo.queue_start_jobs(host, parent, jobs, at.as_deref());
+        assert_eq!(o.code, 0, "{}", o.err);
+    }
+}
+
+fn recover(host: &Host, id: u64, path: &std::path::Path, parent: &str, ack: bool) -> Out {
+    let id = id.to_string();
+    let mut args = vec![
+        "queue",
+        "recover",
+        &id,
+        path.to_str().unwrap(),
+        "--parent",
+        parent,
+        "--json",
+    ];
+    if ack {
+        args.push("--ack-interrupted");
+    }
+    host.cli(&args)
+}
+
+/// A refused recovery launches nothing and leaves the history as it was.
+fn assert_recovery_refused(host: &Host, id: u64, path: &std::path::Path, parent: &str, ack: bool) {
+    let before = (history(host), ls_rows(host).len());
+    let o = recover(host, id, path, parent, ack);
+    assert_eq!(o.code, 1, "{} {}", o.text(), o.err);
+    assert!(o.out.is_empty(), "{}", o.text());
+    assert_eq!((history(host), ls_rows(host).len()), before);
+}
+
+fn assert_recovered_paused(host: &Host, o: &Out, parent: &str) {
+    assert_eq!(o.code, 0, "{}", o.err);
+    wait_json(o);
+    let o = host.cli(&["queue", "status", "--parent", parent, "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(wait_json(&o)["paused"], true);
+}
+
+#[test]
+fn queue_recovery_withholds_launch_when_the_checkpoint_fails() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let host = Host::start("rec-write");
+    let parent = repo.lead(&host);
+    std::fs::create_dir(host.dir.join("recovery.json.tmp")).unwrap();
+    start_jobs(&repo, &host, &parent, "1");
+    history_until(&host, &["failed", "pending"]);
+    assert_eq!(ls_rows(&host).len(), 1);
+    assert!(!host.dir.join("recovery.json").exists());
+    assert_ne!(host.cli(&["queue", "discard", "1"]).code, 0);
+    assert_ne!(host.cli(&["queue", "clear", "--parent", &parent]).code, 0);
+    assert_eq!(active_record(&host, &parent)["id"], 1);
+    std::fs::remove_dir(host.dir.join("recovery.json.tmp")).unwrap();
+    assert_eq!(host.cli(&["queue", "clear", "--parent", &parent]).code, 0);
+    assert!(history(&host).is_empty());
+}
+
+#[test]
+fn queue_recovery_needs_acknowledgement_and_never_replays() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let mut host = Host::start("rec-flat");
+    let parent = repo.lead(&host);
+    let base = repo.head();
+    start_jobs(&repo, &host, &parent, "1");
+    let before = history_until(&host, &["running", "pending"]);
+    let id = before["id"].as_u64().unwrap();
+    assert_eq!(before["active"], true);
+    assert_eq!(before["parent"].to_string(), parent);
+    assert_eq!(
+        canonical(before["plan"]["root"].as_str().unwrap()),
+        canonical(repo.root())
+    );
+    assert_eq!(before["plan"]["branch"], "feature/demo");
+    assert_eq!(before["plan"]["base"], base.as_str());
+    for (i, branch) in ["demo-agent-1", "demo-agent-2"].iter().enumerate() {
+        assert_eq!(before["plan"]["tracks"][i]["branch"], *branch, "{before}");
+    }
+    assert!(before["tracks"][0]["worker"].is_u64(), "{before}");
+    assert!(before["tracks"][1]["worker"].is_null(), "{before}");
+
+    host.restart();
+    let restored = history(&host);
+    assert_eq!(restored.len(), 1, "{restored:?}");
+    assert_eq!(restored[0]["id"], id);
+    assert_eq!(restored[0]["active"], false);
+    assert_eq!(restored[0]["tracks"][0]["interrupted"], true);
+    assert_eq!(restored[0]["tracks"][1]["interrupted"], false);
+    assert_eq!(restored[0]["plan"], before["plan"]);
+
+    let parent = repo.lead(&host);
+    let root = repo.root();
+    assert_recovery_refused(&host, id, &root, &parent, false);
+    let dirty =
+        PathBuf::from(before["plan"]["tracks"][1]["path"].as_str().unwrap()).join("unfinished.txt");
+    std::fs::write(&dirty, "work in progress").unwrap();
+    assert_recovery_refused(&host, id, &root, &parent, true);
+    std::fs::remove_file(dirty).unwrap();
+
+    repo.git(&["commit", "-q", "--allow-empty", "-m", "drift"]);
+    assert_recovery_refused(&host, id, &root, &parent, true);
+    repo.git(&["reset", "-q", "--soft", "HEAD~1"]);
+    assert_eq!(repo.head(), base);
+
+    let alternate = repo.dir.join("menel.toml");
+    let original = std::fs::read_to_string(root.join("menel.toml")).unwrap();
+    std::fs::write(&alternate, original.replace(shell(), "another-tool")).unwrap();
+    assert_recovery_refused(&host, id, &alternate, &parent, true);
+
+    let sessions = ls_rows(&host).len();
+    let o = recover(&host, id, &root, &parent, true);
+    assert_recovered_paused(&host, &o, &parent);
+    // Absence of a launch has no event to wait for.
+    thread::sleep(Duration::from_millis(500));
+    let recovered = active_record(&host, &parent);
+    assert_eq!(recovered["plan"], before["plan"]);
+    assert_eq!(recovered["tracks"][0]["state"], "failed", "{recovered}");
+    assert_eq!(recovered["tracks"][1]["state"], "pending", "{recovered}");
+    for key in ["worker", "attempts"] {
+        assert_eq!(recovered["tracks"][0][key], before["tracks"][0][key]);
+    }
+    assert_eq!(ls_rows(&host).len(), sessions);
+
+    let other = repo.lead(&host);
+    assert_recovery_refused(&host, id, &root, &other, true);
+
+    let sessions = ls_rows(&host).len();
+    let o = host.cli(&["queue", "resume", "--parent", &parent]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let v = active_record(&host, &parent);
+        assert_eq!(v["tracks"][0]["state"], "failed", "{v}");
+        if v["tracks"][1]["state"] == "running" {
+            assert!(v["tracks"][1]["worker"].is_u64(), "{v}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pending track did not start: {v}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(ls_rows(&host).len(), sessions + 1);
+}
+
+#[test]
+fn queue_recovery_keeps_a_checked_producer() {
+    let Some(repo) = TrackRepo::new() else { return };
+    let mut host = Host::start("rec-dep");
+    plan_deps(
+        &repo,
+        &[
+            ("api", &[], CHECK),
+            ("web", &["api"], &[]),
+            ("docs", &["api"], &[]),
+        ],
+    );
+    let parent = repo.lead(&host);
+    start_jobs(&repo, &host, &parent, "1");
+    let v = deps_until(&host, &parent, |v| v["tracks"][0]["state"] == "running");
+    exit_worker(&host, &v["tracks"][0]);
+    let before = history_until(&host, &["succeeded", "running", "pending"]);
+    let api = &before["tracks"][0];
+    assert!(api["worker"].is_u64() && api["check"].is_u64(), "{before}");
+    assert_eq!(api["revision"], repo.head().as_str(), "{before}");
+
+    host.restart();
+    let parent = repo.lead(&host);
+    let sessions = ls_rows(&host).len();
+    let id = before["id"].as_u64().unwrap();
+    let o = recover(&host, id, &repo.root(), &parent, true);
+    assert_recovered_paused(&host, &o, &parent);
+    let recovered = active_record(&host, &parent);
+    assert_eq!(recovered["tracks"][0], *api);
+    assert_eq!(recovered["tracks"][1]["state"], "failed", "{recovered}");
+    assert_eq!(recovered["tracks"][2]["state"], "pending", "{recovered}");
+    assert_eq!(ls_rows(&host).len(), sessions);
+
+    let o = host.cli(&["queue", "resume", "--parent", &parent]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = deps_until(&host, &parent, |v| v["tracks"][2]["state"] == "running");
+    assert_eq!(v["tracks"][1]["state"], "failed", "{v}");
+    // Only `docs` started: neither the producer, its check nor the interrupted worker reran.
+    assert_eq!(ls_rows(&host).len(), sessions + 1, "{v}");
+    assert_eq!(active_record(&host, &parent)["tracks"][0], *api);
 }
 
 #[test]

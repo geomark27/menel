@@ -199,7 +199,7 @@ untouched. Avoid launching the same commands separately via `up`.
   pending work and queue metadata while preserving session history. Status then shows
   zero jobs and an empty track list.
 - Closing the UI or CLI leaves the queue running. Ending the parent discards its queue
-  and stops new launches. Queue state lives in host memory and is lost on host restart.
+  and stops new launches. Plain queues live in memory and end on host restart.
   Ordinary workspace launches keep their current behaviour.
 
 ### Prepare a worktree per track
@@ -309,7 +309,54 @@ menel-cli queue resume --parent 42
 
 Recheck schedules only the original check. A paused queue stays paused until
 resumed. A failed worker needs a new plan. Once a consumer starts, MENEL refuses
-to change its inputs. Queue state and evidence are local to the running host.
+to change its inputs. The host saves the reviewed revisions with the task.
+
+### Recover a worktree queue
+
+With a host advertising `queue-recovery-v1`, queues started with `--branch` have a
+task number independent of session IDs. Keep the workspace file. After a host
+restart, inspect the last recorded state before opening any replacement workers.
+
+```sh
+menel-cli queue history --json
+menel-cli ls --json
+```
+
+Look for an inactive task. Match its root, branch, base and track names to your work.
+Check the worker and check IDs, attempt counts and `interrupted` flags. Inspect the
+files and confirm that no other terminal or background process is still working in
+the checkouts. MENEL can only see sessions on this host. If an agent left edits,
+preserve them and review them before deciding whether to start a new plan.
+
+Open a parent in the original primary checkout with the same execution environment
+(including the WSL distribution). Use the task number from history, the original
+workspace path and the new parent ID. Here they are `1`, `tracks` and `84`.
+
+```sh
+menel-cli queue recover 1 tracks --parent 84
+```
+
+If MENEL reports an interrupted attempt, review its effects first. Once you have
+confirmed that it stopped, repeat the command with `--ack-interrupted`. This marks
+uncertain attempts failed. It never retries them. The primary checkout and every
+worktree must be clean on their recorded branches and full commits. Changing the
+resolved commands, environment, declared folders or dependency rules prevents recovery.
+
+A successful recovery leaves the queue **paused**. Review status and check results.
+Resume separately to launch eligible pending tracks. A failed prerequisite keeps
+its consumers blocked. Verified prerequisites retain their evidence.
+
+```sh
+menel-cli queue status --parent 84 --json
+menel-cli queue resume --parent 84
+```
+
+The host keeps up to 32 tasks in `recovery.json` in its state directory. It contains
+paths, revisions and a plan fingerprint. Command lines, environment values, messages
+and terminal output are excluded from this file. Session restart data is separate.
+Use `menel-cli queue discard 1` to forget an inactive task or `menel-cli queue clear
+--parent 84` to clear an attached queue with no active work. Both leave Git branches
+and files in place. Plain queues and unfinished Git preparations have no checkpoint.
 
 ### Mission Control and attention
 

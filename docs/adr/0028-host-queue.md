@@ -23,7 +23,7 @@ The owner may inspect, pause and resume the queue from another client. A failure
 pending launches. Resume continues the remaining work without retrying completed tracks.
 Clear requires no active workers and discards only queue metadata and pending launches.
 Parent exit stops new launches. Host shutdown cannot launch work. Queue state survives
-client disconnects in memory. A host restart never replays commands or restores a queue.
+client disconnects in memory. A host restart never replays commands or restores a queue automatically.
 
 Append IPC variants behind a feature bit. Replies go to the requesting client. Existing
 clients see ordinary sessions. Queue status omits launch arguments and environment values.
@@ -48,14 +48,19 @@ a visible session with its own exit status and consumes a normal queue slot.
 
 Verify Git inputs through the per-session Git worker. Revalidate the entire
 prerequisite chain before dispatch and after checks. Keep reviewed revisions
-and the worker and check identities in memory. A new revision needs an explicit
+and the worker and check identities. A new revision needs an explicit
 recheck before any consumer has started. Preserve pauses and reject changes to
 inputs already consumed. See [dependency controls](../guide/alpha.md#schedule-tracks-with-dependencies).
 
+### Supervised recovery (C3)
+
+[ADR-0030](0030-queue-recovery.md) adds a checkpoint for prepared worktree queues.
+A developer can attach an inactive task to a new parent after the host verifies the
+original plan and Git inputs. Recovery always pauses. Plain queues remain transient.
+
 ## Consequences
 
-Use dedicated flat plans of finite commands. Nested plans, durable
-recovery after host restart and integration remain future steps.
+Use dedicated flat plans of finite commands. Nested plans and integration remain future steps.
 A successful exit only releases capacity. It does not authorize integration or publication.
 
 ## Alternatives considered
@@ -65,4 +70,4 @@ Starting deferred commands on ordinary workspace open would change existing beha
 
 ## Revisit if
 
-Revisit queue identity and persistence before supporting host restarts or worker retries.
+Revisit queue identity and persistence before supporting worker retries.
