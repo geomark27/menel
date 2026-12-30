@@ -358,6 +358,63 @@ Use `menel-cli queue discard 1` to forget an inactive task or `menel-cli queue c
 --parent 84` to clear an attached queue with no active work. Both leave Git branches
 and files in place. Plain queues and unfinished Git preparations have no checkpoint.
 
+### Limit resources and reassign tracks
+
+With a host and CLI that have `queue-resources-v1`, a queue file can declare limits for all
+its tracks together, and approved alternatives for each one. See the
+[example](../../examples/resources/menel.toml).
+
+```toml
+[queue]
+memory_mb = 4096
+cpu_cores = 2.5
+spend_usd = 5
+mode = "pause"
+
+[[session]]
+name = "api"
+provider = "provider-a"
+model = "model-a"
+command = ["agent-a", "Read TASK.md"]
+
+[[session.alternative]]
+name = "backup"
+provider = "provider-b"
+model = "model-b"
+command = ["agent-b", "Read TASK.md"]
+```
+
+Every key of `[queue]` is optional. The preview lists the limits, providers, models and
+alternatives. Changing any of them after the preview requires a new preview. `up` and the
+workspace editor reject these keys.
+
+`pause` withholds launches and pauses the queue with an attention item. `warn` only raises
+the item. Neither stops a running process. `enforce` is refused, because MENEL cannot impose
+operating system limits yet. With a memory or CPU limit, tracks start one after another,
+each once the previous one has been measured. A peak shorter than 5 seconds only delays the
+next launch. A running track without a sample for 10 seconds also pauses the queue.
+
+```sh
+menel-cli queue resources --parent 42 --json
+menel-cli queue limits --parent 42 --memory-mb 6144 --spend-usd none
+menel-cli queue spend --parent 42 --costs costs.json
+menel-cli queue reassign api --to backup --parent 42
+menel-cli queue resume --parent 42
+```
+
+`costs.json` has the format of [optional costs](#session-resources-and-optional-costs). With
+a spend limit, each finished track with a `provider` needs a cost before another one with a
+provider starts. An unknown cost is never treated as zero. Report `0` if it cost nothing.
+Agents already running can still go over the limit.
+
+Only a track that has never started can be reassigned. Use `--to declared` to go back. The
+alternative keeps the worktree, branch, dependencies and check, and gets only its own `env`.
+The environment of the original command may hold credentials of another provider. MENEL shows
+the provider and model you declare and does not verify them.
+
+None of these commands resumes the queue. After a host restart, recover with the same file.
+Limits and assignments return to the ones in the file and costs must be supplied again.
+
 ### Mission Control and attention
 
 Press Ctrl+Shift+P and choose **Mission Control**. Filter by project, session, agent or

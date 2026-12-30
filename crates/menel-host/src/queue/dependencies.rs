@@ -115,11 +115,15 @@ impl TaskQueue {
 
     /// Reserve at most one Git read at a time. No other pending launch can consume the
     /// slot between verification and dispatch. A pause discards the observation.
-    pub(crate) fn verification(&mut self) -> Option<(usize, Vec<Input>)> {
+    pub(crate) fn verification(&mut self, now: Instant) -> Option<(usize, Vec<Input>)> {
         if !self.graph || !self.has_slot() {
             return None;
         }
         let i = self.tracks.iter().position(|t| self.eligible(t))?;
+        // Confirming launches nothing.
+        if self.tracks[i].gate.phase != Phase::Confirm && !self.admits(i, now) {
+            return None;
+        }
         let mut inputs = self.ancestors(i);
         inputs.push(i);
         let inputs = inputs

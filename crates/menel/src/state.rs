@@ -624,7 +624,8 @@ impl State {
             | HostMsg::Recovery { .. }
             | HostMsg::Dependencies { .. }
             | HostMsg::WorktreeQueue { .. }
-            | HostMsg::QueueStatus { .. } => {}
+            | HostMsg::QueueStatus { .. }
+            | HostMsg::Resources(_) => {}
             HostMsg::SessionRenamed { session, name } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.info.name = name;

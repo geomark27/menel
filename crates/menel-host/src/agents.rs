@@ -18,7 +18,8 @@ use menel_agent::{AgentTemplate, Detector, DetectorConfig, DetectorEvent, Proc, 
 use menel_core::EngineEvent;
 use menel_core::signals::{Scanner, Signal as VtSignal};
 use menel_ipc::msg::{
-    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, HostMsg, Metrics, SessionId,
+    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, AttentionKind, HostMsg, Metrics,
+    SessionId,
 };
 
 use crate::TraceConfig;
@@ -298,13 +299,42 @@ impl Agents {
         }
         let item = AttentionItem {
             id: self.detector.reserve_attention_id(),
-            kind: menel_ipc::msg::AttentionKind::Failed,
+            kind: AttentionKind::Failed,
             session,
             agent: None,
             text: TEXT.into(),
             ts_ms: now,
         };
         self.apply(vec![DetectorEvent::Attention(item)])
+    }
+
+    pub fn budget_over(&mut self, session: SessionId, text: &str, now: u64) -> Vec<HostMsg> {
+        if self
+            .attention
+            .values()
+            .any(|a| a.session == session && a.kind == AttentionKind::BudgetOver && a.text == text)
+        {
+            return Vec::new();
+        }
+        let item = AttentionItem {
+            id: self.detector.reserve_attention_id(),
+            kind: AttentionKind::BudgetOver,
+            session,
+            agent: None,
+            text: text.into(),
+            ts_ms: now,
+        };
+        self.apply(vec![DetectorEvent::Attention(item)])
+    }
+
+    pub fn resolve_budget(&mut self, session: SessionId) -> Vec<HostMsg> {
+        let resolved = self
+            .attention
+            .values()
+            .filter(|a| a.session == session && a.kind == AttentionKind::BudgetOver)
+            .map(|a| DetectorEvent::AttentionResolved(a.id))
+            .collect();
+        self.apply(resolved)
     }
 
     /// A client raised a notification (for example an agent hook running `menel-cli notify`).
@@ -467,7 +497,6 @@ impl Agents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use menel_ipc::msg::AttentionKind;
 
     const S: SessionId = SessionId(1);
 
@@ -529,6 +558,18 @@ mod tests {
         agents.on_ack(item.id);
         assert!(!agents.delivery_failed(S, 3).is_empty());
         assert!(agents.agents().is_empty());
+    }
+
+    #[test]
+    fn budget_items_are_not_duplicated_and_get_resolved() {
+        let mut agents = Agents::with_templates(Vec::new(), 1, 1);
+        assert_eq!(agents.budget_over(S, "memory", 1).len(), 1);
+        assert!(agents.budget_over(S, "memory", 2).is_empty());
+        assert_eq!(agents.budget_over(S, "spend", 3).len(), 1);
+        agents.delivery_failed(S, 4);
+        assert_eq!(agents.resolve_budget(S).len(), 2);
+        assert_eq!(agents.attention().len(), 1);
+        assert!(agents.resolve_budget(S).is_empty());
     }
 
     #[test]

@@ -3,15 +3,18 @@
 
 mod dependencies;
 mod recovery;
+mod resources;
 use dependencies::{Gate, Phase};
 use recovery::Bound;
+use resources::{Resources, Usage};
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use menel_agent::SESSION_ENV;
 use menel_ipc::msg::{
-    HostMsg, MAX_QUEUE_JOBS, MAX_QUEUE_TRACKS, QueueState, QueueTrack, SessionId, SessionSpec,
-    check_session_name,
+    HostMsg, MAX_QUEUE_JOBS, MAX_QUEUE_TRACKS, QueueState, QueueTrack, SessionId, SessionKind,
+    SessionSpec, check_session_name,
 };
 
 #[derive(PartialEq, Eq)]
@@ -22,6 +25,7 @@ struct Track {
     spec: Option<SessionSpec>,
     session: Option<SessionId>,
     state: QueueState,
+    usage: Usage,
 }
 
 impl Track {
@@ -42,6 +46,7 @@ pub(crate) struct TaskQueue {
     /// Set by `bind_worktrees`; only such a queue can be recovered.
     bound: Option<Bound>,
     task_id: Option<u64>,
+    resources: Resources,
 }
 
 impl TaskQueue {
@@ -62,6 +67,7 @@ impl TaskQueue {
         }
         let mut names = HashSet::new();
         let mut tracks = Vec::with_capacity(specs.len());
+        let native = specs.iter().any(|s| s.kind == SessionKind::Native);
         for mut spec in specs {
             let name = check_session_name(&spec.name)?;
             if !names.insert(name.clone()) {
@@ -83,6 +89,7 @@ impl TaskQueue {
                 spec: Some(spec),
                 session: None,
                 state: QueueState::Pending,
+                usage: Usage::default(),
             });
         }
         Ok(Self {
@@ -94,6 +101,7 @@ impl TaskQueue {
             bound: None,
             task_id: None,
             tracks,
+            resources: Resources::new(native),
         })
     }
 
@@ -122,15 +130,18 @@ impl TaskQueue {
 
     /// The next track to launch if a job slot is free, now `Booting`. The caller follows with
     /// [`TaskQueue::launched`] or [`TaskQueue::launch_failed`].
-    pub(crate) fn next_launch(&mut self) -> Option<(usize, SessionSpec)> {
+    pub(crate) fn next_launch(&mut self, now: Instant) -> Option<(usize, SessionSpec)> {
         if self.graph || !self.has_slot() {
             return None;
         }
-        let (index, track) = self
+        let index = self
             .tracks
-            .iter_mut()
-            .enumerate()
-            .find(|(_, t)| t.state == QueueState::Pending)?;
+            .iter()
+            .position(|t| t.state == QueueState::Pending)?;
+        if !self.admits(index, now) {
+            return None;
+        }
+        let track = &mut self.tracks[index];
         let spec = track.spec.take()?;
         track.state = QueueState::Booting;
         track.gate.attempts = track.gate.attempts.saturating_add(1);
@@ -151,6 +162,7 @@ impl TaskQueue {
     pub(crate) fn launch_failed(&mut self, index: usize) {
         if let Some(t) = self.tracks.get_mut(index) {
             t.state = QueueState::Failed;
+            t.usage.never_ran |= t.gate.phase == Phase::Worker;
             self.paused = true;
         }
     }
@@ -161,9 +173,10 @@ impl TaskQueue {
             .find(|t| t.session == Some(session) && t.is_active())
     }
 
-    pub(crate) fn running(&mut self, session: SessionId) {
+    pub(crate) fn running(&mut self, session: SessionId, now: Instant) {
         if let Some(t) = self.active_track(session) {
             t.state = QueueState::Running;
+            t.usage.running_since = Some(now);
         }
     }
 
@@ -174,6 +187,7 @@ impl TaskQueue {
         };
         t.session = None;
         t.state = QueueState::Failed;
+        t.usage.never_ran |= t.gate.phase == Phase::Worker;
         self.paused = true;
         true
     }
@@ -197,8 +211,9 @@ impl TaskQueue {
     }
 
     /// Failed tracks stay failed; only pending ones are launched afterwards.
-    pub(crate) fn resume(&mut self) {
+    pub(crate) fn resume(&mut self, now: Instant) {
         self.paused = false;
+        self.restart_counts(now);
     }
 
     pub(crate) fn has_active(&self) -> bool {
@@ -225,7 +240,7 @@ impl TaskQueue {
 
 #[cfg(test)]
 mod tests {
-    use menel_ipc::msg::{SessionKind, Size};
+    use menel_ipc::msg::Size;
 
     use super::*;
 
@@ -275,36 +290,36 @@ mod tests {
     #[test]
     fn launches_in_order_within_the_job_limit() {
         let mut q = TaskQueue::new(PARENT, 2, vec![spec("a"), spec("b"), spec("c")]).unwrap();
-        let (a, first) = q.next_launch().unwrap();
+        let (a, first) = q.next_launch(Instant::now()).unwrap();
         assert_eq!(first.name, "a");
         assert_eq!(first.parent, Some(PARENT));
         assert!(!first.declared);
         assert!(first.env.is_empty());
         q.launched(a, SessionId(2));
-        let (b, _) = q.next_launch().unwrap();
+        let (b, _) = q.next_launch(Instant::now()).unwrap();
         q.launched(b, SessionId(3));
         // Both slots are taken, one of them still booting.
-        q.running(SessionId(2));
-        assert!(q.next_launch().is_none());
+        q.running(SessionId(2), Instant::now());
+        assert!(q.next_launch(Instant::now()).is_none());
         assert!(q.ended(SessionId(2), true));
         assert!(!q.ended(SessionId(2), true), "an exit counts once");
-        assert_eq!(q.next_launch().unwrap().1.name, "c");
+        assert_eq!(q.next_launch(Instant::now()).unwrap().1.name, "c");
     }
 
     #[test]
     fn failure_pauses_and_resume_skips_the_failed_track() {
         let mut q = TaskQueue::new(PARENT, 1, vec![spec("a"), spec("b"), spec("c")]).unwrap();
-        let (a, _) = q.next_launch().unwrap();
+        let (a, _) = q.next_launch(Instant::now()).unwrap();
         q.launched(a, SessionId(2));
         q.ended(SessionId(2), false);
-        assert!(q.next_launch().is_none());
-        q.resume();
-        let (b, next) = q.next_launch().unwrap();
+        assert!(q.next_launch(Instant::now()).is_none());
+        q.resume(Instant::now());
+        let (b, next) = q.next_launch(Instant::now()).unwrap();
         assert_eq!(next.name, "b");
         q.launch_failed(b);
-        assert!(q.next_launch().is_none());
-        q.resume();
-        assert_eq!(q.next_launch().unwrap().1.name, "c");
+        assert!(q.next_launch(Instant::now()).is_none());
+        q.resume(Instant::now());
+        assert_eq!(q.next_launch(Instant::now()).unwrap().1.name, "c");
         assert_eq!(
             states(&q),
             [QueueState::Failed, QueueState::Failed, QueueState::Booting]
@@ -339,31 +354,31 @@ mod tests {
                 .collect(),
         };
         q.bind_worktrees(&plan).unwrap();
-        let (api, _) = q.verification().unwrap();
+        let (api, _) = q.verification(Instant::now()).unwrap();
         q.pause();
         assert!(q.verified(api, Ok(())).is_none());
-        q.resume();
-        assert_eq!(q.verification().unwrap().0, api);
+        q.resume(Instant::now());
+        assert_eq!(q.verification(Instant::now()).unwrap().0, api);
         assert_eq!(q.verified(api, Ok(())).unwrap().name, "api");
         q.launched(api, SessionId(2));
         assert!(q.ended(SessionId(2), true));
-        assert_eq!(q.verification().unwrap().0, api);
+        assert_eq!(q.verification(Instant::now()).unwrap().0, api);
         assert_eq!(q.verified(api, Ok(())).unwrap().program, "test-api");
         q.launched(api, SessionId(3));
-        assert!(q.verification().is_none());
+        assert!(q.verification(Instant::now()).is_none());
         assert!(q.ended(SessionId(3), true));
-        assert_eq!(q.verification().unwrap().0, api);
+        assert_eq!(q.verification(Instant::now()).unwrap().0, api);
         assert!(q.verified(api, Err("dirty".into())).is_none());
-        q.resume();
-        assert!(q.verification().is_none());
+        q.resume(Instant::now());
+        assert!(q.verification(Instant::now()).is_none());
         q.recheck("api", plan.base.clone()).unwrap();
-        assert_eq!(q.verification().unwrap().0, api);
+        assert_eq!(q.verification(Instant::now()).unwrap().0, api);
         assert_eq!(q.verified(api, Ok(())).unwrap().program, "test-api");
         q.launched(api, SessionId(4));
         assert!(q.ended(SessionId(4), true));
-        assert_eq!(q.verification().unwrap().0, api);
+        assert_eq!(q.verification(Instant::now()).unwrap().0, api);
         assert!(q.verified(api, Ok(())).is_none());
-        let (web, inputs) = q.verification().unwrap();
+        let (web, inputs) = q.verification(Instant::now()).unwrap();
         assert_eq!(inputs.len(), 2);
         let worker = q.verified(web, Ok(())).unwrap();
         let (_, json) = worker

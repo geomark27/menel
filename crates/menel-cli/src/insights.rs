@@ -10,11 +10,11 @@ use crate::commands::{Io, Snapshot, parse, put};
 use crate::format;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Cost {
+pub(crate) struct Cost {
     /// Creation time of the session the row was written for; ids alone can be reused.
-    created_ms: u64,
-    source: &'static str,
-    usd_micros: u64,
+    pub(crate) created_ms: u64,
+    pub(crate) source: &'static str,
+    pub(crate) usd_micros: u64,
 }
 
 /// A `None` total means no session had a cost from that source, which is not the same as zero.
@@ -25,7 +25,7 @@ struct Totals {
     missing: usize,
 }
 
-fn parse_costs(bytes: &[u8]) -> Result<HashMap<SessionId, Cost>, String> {
+pub(crate) fn parse_costs(bytes: &[u8]) -> Result<HashMap<SessionId, Cost>, String> {
     let rows: Vec<Value> =
         serde_json::from_slice(bytes).map_err(|e| format!("not a JSON array: {e}"))?;
     let mut costs = HashMap::new();

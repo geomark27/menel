@@ -1,0 +1,34 @@
+[workspace]
+name = "resources-demo"
+
+# For a Windows host with an explicitly named Debian parent, uncomment both lines.
+# [defaults]
+# shell = "wsl:Debian"
+
+# Limits for all tracks together. `pause` withholds launches and never kills a process.
+[queue]
+memory_mb = 4096
+cpu_cores = 2
+spend_usd = 5
+mode = "pause"
+
+# Provider and model names are fictitious labels. Replace these read-only commands with agents.
+# A spend limit needs the cost of each finished session, supplied with `queue spend`.
+[[session]]
+name = "api"
+provider = "example-ai"
+model = "example-large"
+command = ["git", "status", "--short"]
+
+[[session.alternative]]
+name = "economy"
+provider = "sample-labs"
+model = "sample-small"
+command = ["git", "diff", "--stat"]
+env = { SAMPLE_PROFILE = "economy" }
+
+[[session]]
+name = "review"
+provider = "example-ai"
+model = "example-small"
+command = ["git", "branch", "--show-current"]

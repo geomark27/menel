@@ -3,7 +3,7 @@
 use super::*;
 use crate::git::verify::Input;
 use crate::recovery::{Records, Store};
-use menel_ipc::msg::{RecoveryAction, RecoveryRecord};
+use menel_ipc::msg::{RecoveryAction, RecoveryRecord, ResourcePlan};
 
 pub(super) type Receipt = Receiver<io::Result<()>>;
 
@@ -217,7 +217,13 @@ impl Core {
         self.deliver(client, HostMsg::Recovery { tasks });
     }
 
-    pub(super) fn recovery_request(&mut self, client: ClientId, action: RecoveryAction) {
+    /// `resources` only applies to `Recover`.
+    pub(super) fn recovery_request(
+        &mut self,
+        client: ClientId,
+        action: RecoveryAction,
+        resources: Option<ResourcePlan>,
+    ) {
         if self.history.store.is_none() {
             return self.deliver(
                 client,
@@ -271,7 +277,9 @@ impl Core {
         if !ack_interrupted && record.tracks.iter().any(|t| t.interrupted()) {
             return self.deliver(client,bad("inspect interrupted attempts and confirm no process is still working with --ack-interrupted"));
         }
-        let queue = match TaskQueue::restore(parent, record, tracks, rules) {
+        let restored = TaskQueue::restore(parent, record, tracks, rules, resources)
+            .and_then(|q| check_supported(&q).map(|()| q));
+        let queue = match restored {
             Ok(q) => q,
             Err(e) => return self.deliver(client, bad(e)),
         };

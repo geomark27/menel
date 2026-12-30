@@ -4,7 +4,7 @@
 //! specs again and a fingerprint proves they are the ones the queue started with.
 
 use super::*;
-use menel_ipc::msg::{GitPlan, RecoveryRecord, SavedTrack, SessionKind, TrackRule};
+use menel_ipc::msg::{GitPlan, RecoveryRecord, ResourcePlan, SavedTrack, SessionKind, TrackRule};
 use sha2::{Digest, Sha256};
 
 const INTERRUPTED: &str = "interrupted by a host restart; review before continuing";
@@ -28,8 +28,14 @@ impl TaskQueue {
             launches.push((spec, &t.gate.rule));
         }
         let kind = launches.first().ok_or("empty queue")?.0.kind.clone();
-        let bytes = serde_json::to_vec(&(self.jobs, plan, launches))
-            .map_err(|_| "cannot fingerprint the queue")?;
+        let resources = &self.resources.plan;
+        // Without resources the input stays the one of older checkpoints.
+        let bytes = if resources.is_empty() {
+            serde_json::to_vec(&(self.jobs, plan, launches))
+        } else {
+            serde_json::to_vec(&(self.jobs, plan, launches, resources))
+        }
+        .map_err(|_| "cannot fingerprint the queue")?;
         Ok(Bound {
             kind,
             plan: plan.clone(),
@@ -86,6 +92,7 @@ impl TaskQueue {
         record: &RecoveryRecord,
         specs: Vec<SessionSpec>,
         rules: Vec<TrackRule>,
+        resources: Option<ResourcePlan>,
     ) -> Result<Self, String> {
         let count = record.tracks.len();
         if specs.len() != count || rules.len() != count || record.plan.tracks.len() != count {
@@ -96,6 +103,9 @@ impl TaskQueue {
         }
         let mut queue = Self::new(parent, record.jobs, specs)?;
         queue.configure(rules)?;
+        if let Some(resources) = resources {
+            queue.set_resources(resources)?;
+        }
         queue.bind_worktrees(&record.plan)?;
         if queue.bound.as_ref().map(|b| &b.fingerprint) != Some(&record.fingerprint) {
             return Err("the queue definition changed since it was started".into());
@@ -202,7 +212,9 @@ fn possible(saved: &SavedTrack, phase: &Phase, has_check: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use menel_ipc::msg::{GitPlanTrack, Size};
+    use std::time::Instant;
+
+    use menel_ipc::msg::{Alternative, GitPlanTrack, QueueLimits, Size, TrackAssignment};
 
     use super::*;
 
@@ -266,14 +278,14 @@ mod tests {
     }
 
     fn dispatch(q: &mut TaskQueue, session: u64) -> SessionSpec {
-        let (i, _) = q.verification().unwrap();
+        let (i, _) = q.verification(Instant::now()).unwrap();
         let spec = q.verified(i, Ok(())).unwrap();
         q.launched(i, SessionId(session));
         spec
     }
 
     fn restored(record: &RecoveryRecord) -> TaskQueue {
-        TaskQueue::restore(NEW, record, specs(), rules()).unwrap()
+        TaskQueue::restore(NEW, record, specs(), rules(), None).unwrap()
     }
 
     fn states(q: &TaskQueue) -> Vec<QueueState> {
@@ -301,15 +313,17 @@ mod tests {
         assert!(q.paused && !q.has_active());
         assert_eq!(q.task_id(), Some(7));
         assert_eq!(q.checkpoint().unwrap().parent, NEW);
-        assert!(q.verification().is_none() && q.next_launch().is_none());
-        q.resume();
+        assert!(
+            q.verification(Instant::now()).is_none() && q.next_launch(Instant::now()).is_none()
+        );
+        q.resume(Instant::now());
         assert_eq!(dispatch(&mut q, 60).parent, Some(NEW));
     }
 
     #[test]
     fn refuses_a_changed_definition() {
         let record = started(rules()).checkpoint().unwrap();
-        let refused = |specs, rules| TaskQueue::restore(NEW, &record, specs, rules).is_err();
+        let refused = |specs, rules| TaskQueue::restore(NEW, &record, specs, rules, None).is_err();
         for change in [
             |s: &mut SessionSpec| s.program.push('x'),
             |s: &mut SessionSpec| s.args.clear(),
@@ -334,8 +348,11 @@ mod tests {
         let record = q.checkpoint().unwrap();
         let mut q = restored(&record);
         assert_eq!(states(&q), [QueueState::Failed, QueueState::Pending]);
-        q.resume();
-        assert!(q.verification().is_none(), "web still waits for api");
+        q.resume(Instant::now());
+        assert!(
+            q.verification(Instant::now()).is_none(),
+            "web still waits for api"
+        );
         assert!(q.recheck("api", plan().base).is_err());
         let again = restored(&q.checkpoint().unwrap());
         assert_eq!(states(&again), states(&q));
@@ -348,7 +365,7 @@ mod tests {
         assert!(q.ended(SessionId(2), true));
         let waiting = q.checkpoint().unwrap();
         let mut next = restored(&waiting);
-        next.resume();
+        next.resume(Instant::now());
         assert_eq!(dispatch(&mut next, 60).program, "secret-check");
 
         dispatch(&mut q, 3);
@@ -356,8 +373,8 @@ mod tests {
         assert_eq!(running.tracks[0].state, QueueState::Failed);
         assert_eq!(running.tracks[0].gate.worker_id, Some(SessionId(2)));
         assert_eq!(running.tracks[0].gate.check_id, Some(SessionId(3)));
-        running.resume();
-        assert!(running.verification().is_none());
+        running.resume(Instant::now());
+        assert!(running.verification(Instant::now()).is_none());
 
         assert!(q.ended(SessionId(3), true));
         let confirming = restored(&q.checkpoint().unwrap());
@@ -367,24 +384,24 @@ mod tests {
     #[test]
     fn verified_evidence_survives() {
         let mut q = started(rules());
-        let (i, _) = q.verification().unwrap();
+        let (i, _) = q.verification(Instant::now()).unwrap();
         q.verified(i, Ok(())).unwrap();
         q.launched(i, SessionId(2));
         assert!(q.ended(SessionId(2), true));
         let revision = "b".repeat(40);
-        q.verification().unwrap();
+        q.verification(Instant::now()).unwrap();
         assert!(q.verified(i, Err("moved".into())).is_none());
-        q.resume();
+        q.resume(Instant::now());
         q.recheck("api", revision.clone()).unwrap();
         dispatch(&mut q, 3);
         assert!(q.ended(SessionId(3), true));
-        q.verification().unwrap();
+        q.verification(Instant::now()).unwrap();
         assert!(q.verified(i, Ok(())).is_none());
 
         let mut q = restored(&q.checkpoint().unwrap());
         assert_eq!(states(&q), [QueueState::Succeeded, QueueState::Pending]);
-        q.resume();
-        let (web, inputs) = q.verification().unwrap();
+        q.resume(Instant::now());
+        let (web, inputs) = q.verification(Instant::now()).unwrap();
         assert_eq!(web, 1);
         assert_eq!(inputs[0].revision, revision);
     }
@@ -395,11 +412,11 @@ mod tests {
         q.bind_worktrees(&plan()).unwrap();
         q.set_task_id(7);
         let record = q.checkpoint().unwrap();
-        let mut q =
-            TaskQueue::restore(NEW, &record, specs(), vec![TrackRule::default(); 2]).unwrap();
-        q.resume();
-        assert!(q.next_launch().is_none());
-        assert!(q.verification().is_some());
+        let rules = vec![TrackRule::default(); 2];
+        let mut q = TaskQueue::restore(NEW, &record, specs(), rules, None).unwrap();
+        q.resume(Instant::now());
+        assert!(q.next_launch(Instant::now()).is_none());
+        assert!(q.verification(Instant::now()).is_some());
     }
 
     #[test]
@@ -421,7 +438,73 @@ mod tests {
         ] {
             let mut bad = record.clone();
             tamper(&mut bad);
-            assert!(TaskQueue::restore(NEW, &bad, specs(), rules()).is_err());
+            assert!(TaskQueue::restore(NEW, &bad, specs(), rules(), None).is_err());
         }
+    }
+
+    fn resources() -> ResourcePlan {
+        ResourcePlan {
+            limits: QueueLimits {
+                memory_mb: Some(100),
+                ..Default::default()
+            },
+            tracks: vec![
+                TrackAssignment {
+                    provider: Some("p".into()),
+                    model: Some("m".into()),
+                    alternatives: vec![Alternative {
+                        name: "other".into(),
+                        provider: "q".into(),
+                        model: "n".into(),
+                        program: "other-program".into(),
+                        args: vec![],
+                        env: vec![],
+                    }],
+                },
+                TrackAssignment::default(),
+            ],
+        }
+    }
+
+    fn limited(plan_of_queue: ResourcePlan) -> TaskQueue {
+        let mut q = TaskQueue::new(OLD, 2, specs()).unwrap();
+        q.configure(rules()).unwrap();
+        q.set_resources(plan_of_queue).unwrap();
+        q.bind_worktrees(&plan()).unwrap();
+        q.set_task_id(7);
+        q
+    }
+
+    fn restore_with(
+        record: &RecoveryRecord,
+        resources: Option<ResourcePlan>,
+    ) -> Result<TaskQueue, String> {
+        TaskQueue::restore(NEW, record, specs(), rules(), resources)
+    }
+
+    #[test]
+    fn an_empty_plan_keeps_the_old_fingerprint() {
+        let empty = ResourcePlan {
+            tracks: vec![Default::default(); 2],
+            ..Default::default()
+        };
+        let old = started(rules()).checkpoint().unwrap();
+        assert_eq!(limited(empty).checkpoint().unwrap(), old);
+    }
+
+    #[test]
+    fn the_fingerprint_covers_the_declared_resources_only() {
+        let mut q = limited(resources());
+        q.set_limits(QueueLimits::default()).unwrap();
+        q.reassign("api", "other").unwrap();
+        let record = q.checkpoint().unwrap();
+        assert!(restore_with(&record, Some(resources())).is_ok());
+        assert!(restore_with(&record, None).is_err());
+        let mut limit = resources();
+        limit.limits.memory_mb = Some(101);
+        assert!(restore_with(&record, Some(limit)).is_err());
+        let mut alternative = resources();
+        alternative.tracks[0].alternatives[0].program.push('x');
+        assert!(restore_with(&record, Some(alternative)).is_err());
     }
 }
