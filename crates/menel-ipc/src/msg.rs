@@ -10,7 +10,7 @@ pub mod git;
 pub mod guest;
 pub mod messaging;
 
-pub use git::{GitBranch, GitError, GitErrorKind, GitInfo, GitWorktree};
+pub use git::{GitBranch, GitError, GitErrorKind, GitInfo, GitPlan, GitPlanTrack, GitWorktree};
 pub use messaging::*;
 
 pub const PROTOCOL_VERSION: u16 = 4;
@@ -37,6 +37,9 @@ pub const MAX_QUEUE_JOBS: u16 = 16;
 
 /// Host feature: it answers `ClientMsg::Messaging` with `HostMsg::Messaging` (ADR-0029).
 pub const FEATURE_MESSAGING_V1: &str = "messaging-v1";
+
+/// Git-backed queues prepared in the parent session (ADR-0026).
+pub const FEATURE_WORKTREE_QUEUE_V1: &str = "worktree-queue-v1";
 
 /// Most lines a `ClientMsg::ScreenText` gets back; the host clamps larger requests.
 pub const MAX_SCREEN_LINES: u32 = 2_000;
@@ -417,6 +420,14 @@ pub enum ClientMsg {
         action: QueueAction,
     },
     Messaging(MessageAction),
+    /// Without an expected commit this is strictly a preview.
+    WorktreeQueue {
+        parent: SessionId,
+        branch: String,
+        expected: Option<String>,
+        jobs: u16,
+        tracks: Vec<SessionSpec>,
+    },
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -530,6 +541,10 @@ pub enum HostMsg {
         tracks: Vec<QueueTrack>,
     },
     Messaging(MessageResult),
+    WorktreeQueue {
+        parent: SessionId,
+        result: Result<GitPlan, GitError>,
+    },
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.

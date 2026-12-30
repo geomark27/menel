@@ -621,6 +621,7 @@ impl State {
             HostMsg::ScreenText { .. }
             | HostMsg::AgentReportAccepted { .. }
             | HostMsg::Messaging(_)
+            | HostMsg::WorktreeQueue { .. }
             | HostMsg::QueueStatus { .. } => {}
             HostMsg::SessionRenamed { session, name } => {
                 if let Some(s) = self.sessions.get_mut(&session) {

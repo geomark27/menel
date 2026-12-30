@@ -28,10 +28,20 @@ client disconnects in memory. A host restart never replays commands or restores 
 Append IPC variants behind a feature bit. Replies go to the requesting client. Existing
 clients see ordinary sessions. Queue status omits launch arguments and environment values.
 
+### Optional Git preparation (C1)
+
+[ADR-0026](0026-native-orchestration.md) adds a separate `worktree-queue-v1` operation.
+The host retains one in-memory preview per live parent. Match the resolved queue and
+the full Git plan before applying. Run Git through the existing per-session worker in
+the parent environment. Reserve the queue slot during setup and honour a pause before
+launching. On failure preserve partial work and report it to the requester. Only a
+verified set of worktrees enters the scheduler. Ordinary queue starts keep their
+existing semantics. See the [CLI workflow](../guide/alpha.md#prepare-a-worktree-per-track).
+
 ## Consequences
 
 Use dedicated flat plans of finite commands. Nested plans, dependency scheduling, durable
-recovery after host restart and automatic worktree preparation remain future steps.
+recovery after host restart and integration remain future steps.
 A successful exit only releases capacity. It does not authorize integration or publication.
 
 ## Alternatives considered

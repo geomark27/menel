@@ -29,9 +29,10 @@ use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
     AgentState, BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_AGENT_REPORT_V1,
     FEATURE_GIT, FEATURE_MESSAGING_V1, FEATURE_QUEUE_V1, FEATURE_RESTART, FEATURE_SCREEN,
-    FEATURE_WORKTREE_ADD, HostMsg, MAX_SCREEN_LINES, MessageAction, MetricsScope, PROTOCOL_VERSION,
-    ProjectColor, QueueAction, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState,
-    Size, WSL_LOGIN_SHELL, check_group_name, check_session_name, validate_agent_report,
+    FEATURE_WORKTREE_ADD, FEATURE_WORKTREE_QUEUE_V1, HostMsg, MAX_SCREEN_LINES, MessageAction,
+    MetricsScope, PROTOCOL_VERSION, ProjectColor, QueueAction, SessionId, SessionInfo, SessionKind,
+    SessionSpec, SessionState, Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
+    validate_agent_report,
 };
 use menel_ipc::transport::Connection;
 
@@ -245,6 +246,11 @@ enum End {
     Lost(String),
 }
 
+struct Preparation {
+    queue: TaskQueue,
+    applying: bool,
+}
+
 struct Session {
     info: SessionInfo,
     /// `None` for sessions loaded as `Lost` from a previous host run.
@@ -260,6 +266,10 @@ struct Session {
     /// Wall-clock time (ms) of the last `Bell` broadcast; see [`bell_due`].
     last_bell_ms: Option<u64>,
     git: Queue,
+    /// Reserve the parent's one queue slot until every worktree exists.
+    preparing: Option<Preparation>,
+    /// Bound to this live parent. In-memory only, since launch specs may contain secrets.
+    preview: Option<(TaskQueue, menel_ipc::msg::GitPlan)>,
     /// How it was started, for `Restart`; `None` for a session loaded from a `state.json` written
     /// before launches were kept.
     launch: Option<Launch>,
@@ -422,6 +432,8 @@ impl Core {
                     finished_at: Some(Instant::now()),
                     last_bell_ms: None,
                     git: Queue::default(),
+                    preparing: None,
+                    preview: None,
                     launch,
                     env: Vec::new(),
                 },
@@ -624,6 +636,7 @@ impl Core {
                             FEATURE_AGENT_REPORT_V1.into(),
                             FEATURE_QUEUE_V1.into(),
                             FEATURE_MESSAGING_V1.into(),
+                            FEATURE_WORKTREE_QUEUE_V1.into(),
                         ],
                     },
                 );
@@ -719,6 +732,13 @@ impl Core {
             }
             ClientMsg::Restart { session } => self.restart(id, session),
             ClientMsg::ScreenText { session, lines } => self.screen_text(id, session, lines),
+            ClientMsg::WorktreeQueue {
+                parent,
+                branch,
+                expected,
+                jobs,
+                tracks,
+            } => self.prepare_queue(id, parent, branch, expected, jobs, tracks),
             ClientMsg::GitWorktreeAdd {
                 session,
                 branch,
@@ -786,11 +806,85 @@ impl Core {
 
     // ----- task queues ------------------------------------------------------------------
 
+    fn prepare_queue(
+        &mut self,
+        client: ClientId,
+        parent: SessionId,
+        branch: String,
+        expected: Option<String>,
+        jobs: u16,
+        tracks: Vec<SessionSpec>,
+    ) {
+        let bad = |message: &str| err(ErrorCode::BadRequest, message);
+        if self.shutdown_deadline.is_some() || !self.session_running(parent) {
+            return self.deliver(client, bad("worktrees require a running parent"));
+        }
+        let Some(folder) = self.git_folder(parent) else {
+            return self.deliver(client, bad("parent has no working directory"));
+        };
+        let Some(s) = self.sessions.get_mut(&parent) else {
+            return;
+        };
+        if s.preparing.is_some() || self.queues.contains_key(&parent) {
+            return self.deliver(client, bad("this session already has a queue"));
+        }
+        if tracks.iter().any(|t| t.kind != s.info.kind) {
+            return self.deliver(
+                client,
+                bad("tracks must use the parent's native or WSL environment"),
+            );
+        }
+        let count = tracks.len();
+        let queue = match TaskQueue::new(parent, jobs, tracks) {
+            Ok(q) => q,
+            Err(e) => return self.deliver(client, bad(&e)),
+        };
+        let preview = s.preview.take();
+        let expected = if let Some(sha) = expected {
+            let Some((reviewed, plan)) = preview else {
+                return self.deliver(client, bad("run --dry-run on this parent before --at"));
+            };
+            if reviewed != queue || plan.branch != branch || plan.base != sha {
+                return self.deliver(client, bad("the plan changed. Preview again"));
+            }
+            Some(Box::new(plan))
+        } else {
+            None
+        };
+        s.preparing = Some(Preparation {
+            queue,
+            applying: expected.is_some(),
+        });
+        s.git.push_change(Job::Prepare {
+            client,
+            branch,
+            count: count as u16,
+            expected,
+            folder,
+        });
+        self.git_pump(parent);
+    }
+
     fn queue_request(&mut self, client: ClientId, parent: SessionId, action: QueueAction) {
         if !self.sessions.contains_key(&parent) {
             return self.unknown_session(client, parent);
         }
         let bad = |message: &str| err(ErrorCode::BadRequest, message);
+        if let Some(prep) = self
+            .sessions
+            .get_mut(&parent)
+            .and_then(|s| s.preparing.as_mut())
+        {
+            // Pause during a long checkout must take effect before the first worker starts.
+            if prep.applying && matches!(action, QueueAction::Status | QueueAction::Pause) {
+                if matches!(action, QueueAction::Pause) {
+                    prep.queue.pause();
+                }
+                let status = prep.queue.status(parent);
+                return self.deliver(client, status);
+            }
+            return self.deliver(client, bad("worktree preparation in progress"));
+        }
         match action {
             QueueAction::Start { jobs, tracks } => {
                 if self.shutdown_deadline.is_some() {
@@ -825,6 +919,9 @@ impl Core {
                     return self.deliver(client, bad("the queue still has active sessions"));
                 }
                 self.queues.remove(&parent);
+                if let Some(s) = self.sessions.get_mut(&parent) {
+                    s.preview = None;
+                }
             }
         }
         let status = match self.queues.get(&parent) {
@@ -1306,6 +1403,8 @@ impl Core {
                 finished_at: None,
                 last_bell_ms: None,
                 git: Queue::new(spec.cwd.clone()),
+                preparing: None,
+                preview: None,
                 launch: Some(launch),
                 env,
             },
@@ -1687,6 +1786,7 @@ impl Core {
         if !s.is_active() {
             return;
         }
+        s.preview = None;
         let killed = s.kill_requested;
         let lived = hostlog::duration_text(now_ms().saturating_sub(s.info.created_ms));
         let label = session_label(&s.info);
@@ -1809,6 +1909,23 @@ impl Core {
                 self.broadcast(HostMsg::GitStatus { session: id, info });
                 continue;
             }
+            if let Job::Prepare {
+                folder: approved, ..
+            } = &job
+                && (Some(approved) != folder.as_ref()
+                    || s.kill_requested
+                    || self.shutdown_deadline.is_some())
+            {
+                self.git_unanswerable(
+                    id,
+                    job,
+                    GitError {
+                        kind: GitErrorKind::Failed,
+                        message: "parent stopped or changed directory before preparation".into(),
+                    },
+                );
+                continue;
+            }
             let handle = s.io.as_ref().map(|io| io.handle.clone());
             let (Some(handle), Some(cwd)) = (handle, folder) else {
                 self.git_unanswerable(id, job, no_folder_error());
@@ -1858,6 +1975,18 @@ impl Core {
                     self.deliver(c, no_branches(id));
                 }
             }
+            Job::Prepare { client, .. } => {
+                if let Some(s) = self.sessions.get_mut(&id) {
+                    s.preparing = None;
+                }
+                self.deliver(
+                    client,
+                    HostMsg::WorktreeQueue {
+                        parent: id,
+                        result: Err(error),
+                    },
+                );
+            }
             Job::Switch { client, .. }
             | Job::Worktree { client, .. }
             | Job::WorktreeAdd { client, .. } => self.deliver(
@@ -1878,6 +2007,47 @@ impl Core {
             return;
         }
         match (request, outcome) {
+            (
+                Job::Prepare {
+                    client,
+                    expected,
+                    folder,
+                    ..
+                },
+                Outcome::Prepared(mut result),
+            ) => {
+                let queue = s.preparing.take().map(|p| p.queue);
+                if expected.is_none() {
+                    if let (Some(queue), Ok(plan)) = (queue, &result)
+                        && s.is_active()
+                    {
+                        s.preview = Some((queue, plan.clone()));
+                    }
+                } else {
+                    s.git.invalidate();
+                    s.git.push_status_first();
+                    result = result.and_then(|plan| {
+                        let failed = |message: &str| GitError {
+                            kind: GitErrorKind::Failed,
+                            message: format!(
+                                "{message}. Inspect the prepared worktrees before retrying"
+                            ),
+                        };
+                        if !self.session_running(id)
+                            || self.shutdown_deadline.is_some()
+                            || self.git_folder(id).as_ref() != Some(&folder)
+                        {
+                            return Err(failed("parent stopped or changed directory"));
+                        }
+                        let mut queue = queue.ok_or_else(|| failed("queue reservation lost"))?;
+                        queue.bind_worktrees(&plan).map_err(|e| failed(&e))?;
+                        self.queues.insert(id, queue);
+                        self.queue_pump(id);
+                        Ok(plan)
+                    });
+                }
+                self.deliver(client, HostMsg::WorktreeQueue { parent: id, result });
+            }
             (Job::Status, Outcome::Status(result)) => {
                 let info = match result {
                     Ok(info) => {

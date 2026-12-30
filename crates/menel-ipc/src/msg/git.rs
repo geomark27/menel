@@ -22,6 +22,21 @@ pub struct GitInfo {
     pub linked: bool,
 }
 
+/// A checked plan in the parent session's filesystem, in workspace declaration order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPlan {
+    pub root: String,
+    pub base: String,
+    pub branch: String,
+    pub tracks: Vec<GitPlanTrack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPlanTrack {
+    pub branch: String,
+    pub path: String,
+}
+
 /// A local branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitBranch {
@@ -60,15 +75,15 @@ pub enum GitErrorKind {
     Timeout,
     /// Any other git failure; `message` has git's own text.
     Failed,
-    /// Only sent in answer to `GitWorktreeAdd`.
+    /// A branch name is taken.
     BranchExists,
-    /// The folder for the new worktree is taken. Only sent in answer to `GitWorktreeAdd`.
+    /// The folder for the new worktree is taken.
     PathExists {
         path: String,
     },
 }
 
-/// Failure of `GitSwitch`, `GitWorktree` or `GitWorktreeAdd`.
+/// Failure of a Git operation in a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitError {
     pub kind: GitErrorKind,

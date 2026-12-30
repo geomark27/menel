@@ -9,6 +9,7 @@ use menel_ipc::msg::{
     check_session_name,
 };
 
+#[derive(PartialEq, Eq)]
 struct Track {
     name: String,
     /// Taken when the track is launched: a track is never launched twice.
@@ -23,6 +24,7 @@ impl Track {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct TaskQueue {
     jobs: u16,
     /// Set by `Pause` and by any failed track.
@@ -75,6 +77,19 @@ impl TaskQueue {
             paused: false,
             tracks,
         })
+    }
+
+    /// A reserved queue has never been pumped. Replace all declared working directories
+    /// before making any track eligible for launch.
+    pub(crate) fn bind_worktrees(&mut self, plan: &menel_ipc::msg::GitPlan) -> Result<(), String> {
+        if self.tracks.len() != plan.tracks.len() {
+            return Err("worktree count changed".into());
+        }
+        for (track, tree) in self.tracks.iter_mut().zip(&plan.tracks) {
+            let spec = track.spec.as_mut().ok_or("track already launched")?;
+            spec.cwd = Some(tree.path.clone());
+        }
+        Ok(())
     }
 
     /// The next track to launch if a job slot is free, now `Booting`. The caller follows with
